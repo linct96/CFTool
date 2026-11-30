@@ -198,6 +198,7 @@ impl Running {
     }
 
     // Only used for short command output.
+    #[cfg(target_os = "macos")]
     pub fn output(&mut self, control: &Control, timeout: Duration) -> Result<(ExitStatus, String)> {
         let status = self.wait(control, Some(timeout))?;
         let mut output = String::new();
