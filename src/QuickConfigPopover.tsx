@@ -28,7 +28,10 @@ export function formatCfstSummary(values: CfstSettingsDraft) {
   const download = values.download ? '下载测速' : null
   const threads = values.n != null && !Number.isNaN(values.n) ? `最多 ${values.n} 线程` : null
   const colo = values.mode === 'http' && values.cfcolo.trim() ? values.cfcolo.trim() : null
-  return [mode, download, threads, colo].filter(Boolean).join(' · ')
+  const port = values.fallbackPort
+    ? `补端口 ${values.fallbackPort}`
+    : `随机 ${values.portProtocol.toUpperCase()} 端口`
+  return [mode, download, port, threads, colo].filter(Boolean).join(' · ')
 }
 
 export function QuickConfigPopover({

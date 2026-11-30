@@ -21,6 +21,26 @@ use url::Url;
 use uuid::Uuid;
 
 pub const MAX_XRAY_TESTS: usize = 2048;
+const MAX_XRAY_NOTE_BYTES: usize = 1024 * 1024;
+
+fn xray_combination_limit() -> String {
+    format!("目标和节点的测速组合不能超过 {MAX_XRAY_TESTS} 个")
+}
+
+fn reserve_xray_notes<'a>(
+    budget: &mut usize,
+    notes: impl IntoIterator<Item = &'a String>,
+    copies: usize,
+) -> Result<()> {
+    for note in notes {
+        *budget = note
+            .len()
+            .checked_mul(copies)
+            .and_then(|bytes| budget.checked_sub(bytes))
+            .ok_or("目标与节点组合的备注过长，请缩短备注、节点名称或减少节点")?;
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 pub struct Request {
@@ -69,6 +89,8 @@ pub struct Group {
     pub node: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_port: Option<u16>,
     pub cfst: Vec<Row>,
     pub xray: Vec<Row<Endpoint>>,
 }
@@ -743,12 +765,14 @@ pub fn run_xray(
         emit(Event::Subscription { line });
         candidates::fetch(url, control)
     })?;
-    if nodes.len().saturating_mul(hosts.len()) > MAX_XRAY_TESTS {
-        return Err(format!("目标和节点的测速组合不能超过 {MAX_XRAY_TESTS} 个").into());
+    if hosts.len() > MAX_XRAY_TESTS / nodes.len() {
+        return Err(xray_combination_limit().into());
     }
-    let note_bytes: usize = hosts.values().flatten().map(|note| note.len()).sum();
-    if note_bytes.saturating_mul(nodes.len()) > 1024 * 1024 {
-        return Err("目标与节点组合的备注过长，请缩短备注或减少节点".into());
+    let mut note_budget = MAX_XRAY_NOTE_BYTES;
+    reserve_xray_notes(&mut note_budget, hosts.values().flatten(), nodes.len())?;
+    let mut config_budget = xray::MAX_BATCH_CONFIG_BYTES;
+    for node in &nodes {
+        node.reserve_batch_config(hosts.len(), &mut config_budget)?;
     }
     let node_refs = nodes
         .iter()
@@ -821,72 +845,19 @@ pub fn rerun_xray(
     if record.kind != Kind::Xray || record.status != Status::Completed {
         return Err("只能重测已完成的 Xray 记录".into());
     }
-    let known: BTreeSet<Endpoint> = record
+    let known: BTreeSet<_> = record
         .retests
         .iter()
         .flatten()
-        .map(|test| test.endpoint.clone())
+        .map(|test| &test.endpoint)
         .collect();
-    if !endpoints.is_subset(&known) {
+    if !endpoints.iter().all(|endpoint| known.contains(endpoint)) {
         return Err("勾选的入口不在本轮 Xray 结果中".into());
     }
     let nodes = parse_nodes(node_text, engine)?;
     let xray_options = xray::Options::parse(settings)?;
 
-    let mut notes_by_endpoint = HashMap::<Endpoint, Vec<String>>::new();
-    for test in record.retests.iter().flatten() {
-        if !test.notes.is_empty() {
-            notes_by_endpoint
-                .entry(test.endpoint.clone())
-                .or_insert_with(|| test.notes.clone());
-        }
-    }
-
-    let mut node_indices: HashMap<String, usize> = record
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(idx, node)| (node.fingerprint.clone(), idx))
-        .collect();
-    for node in &nodes {
-        let fingerprint = node.fingerprint();
-        let idx = *node_indices.entry(fingerprint.clone()).or_insert_with(|| {
-            let idx = record.nodes.len();
-            record.nodes.push(NodeRef {
-                default_port: node.port,
-                fingerprint,
-                name: node.name.clone(),
-            });
-            record.retests.push(Vec::new());
-            idx
-        });
-        if node.name.is_some() {
-            record.nodes[idx].name.clone_from(&node.name);
-        }
-        let tests = &mut record.retests[idx];
-        let mut missing = endpoints.clone();
-        for test in tests.iter_mut() {
-            if missing.remove(&test.endpoint) {
-                test.rerun = true;
-            }
-        }
-        tests.extend(missing.into_iter().map(|endpoint| {
-            Retest {
-                notes: notes_by_endpoint
-                    .get(&endpoint)
-                    .cloned()
-                    .unwrap_or_default(),
-                endpoint,
-                row: None,
-                rerun: false,
-            }
-        }));
-    }
-
-    let total_tests: usize = record.retests.iter().map(Vec::len).sum();
-    if total_tests > MAX_XRAY_TESTS {
-        return Err(format!("目标和节点的测速组合不能超过 {MAX_XRAY_TESTS} 个").into());
-    }
+    prepare_xray_rerun(&mut record, endpoints, &nodes)?;
 
     record.settings = xray_options.snapshot();
     confirm_pending_routes(&record, control, &emit)?;
@@ -901,6 +872,100 @@ pub fn rerun_xray(
         id: id.into(),
         groups,
     })
+}
+
+fn prepare_xray_rerun(
+    record: &mut Record,
+    endpoints: &BTreeSet<Endpoint>,
+    nodes: &[xray::Node],
+) -> Result<()> {
+    let node_indices: HashMap<_, _> = record
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.fingerprint.as_str(), idx))
+        .collect();
+    let mut combinations = MAX_XRAY_TESTS
+        .checked_sub(record.retests.iter().map(Vec::len).sum::<usize>())
+        .ok_or_else(xray_combination_limit)?;
+    let mut note_budget = MAX_XRAY_NOTE_BYTES;
+    let mut config_budget = xray::MAX_BATCH_CONFIG_BYTES;
+    let mut notes_by_endpoint = HashMap::new();
+    for test in record.retests.iter().flatten() {
+        reserve_xray_notes(&mut note_budget, &test.notes, 1)?;
+        if !test.notes.is_empty() && endpoints.contains(&test.endpoint) {
+            notes_by_endpoint
+                .entry(&test.endpoint)
+                .or_insert(&test.notes);
+        }
+    }
+
+    let mut updates = Vec::new();
+    for node in nodes {
+        let fingerprint = node.fingerprint();
+        let index = node_indices.get(fingerprint.as_str()).copied();
+        let existing: BTreeSet<_> = index
+            .into_iter()
+            .flat_map(|idx| &record.retests[idx])
+            .map(|test| &test.endpoint)
+            .filter(|endpoint| endpoints.contains(*endpoint))
+            .collect();
+        combinations = combinations
+            .checked_sub(endpoints.len() - existing.len())
+            .ok_or_else(xray_combination_limit)?;
+        // Only the selected endpoints will be in the new engine batch.
+        node.reserve_batch_config(endpoints.len(), &mut config_budget)?;
+        let missing: Vec<_> = endpoints
+            .iter()
+            .filter(|endpoint| !existing.contains(*endpoint))
+            .map(|endpoint| {
+                let notes = notes_by_endpoint
+                    .get(endpoint)
+                    .map_or(&[][..], |notes| notes.as_slice());
+                reserve_xray_notes(&mut note_budget, notes, 1)?;
+                Ok((endpoint, notes))
+            })
+            .collect::<Result<_>>()?;
+        updates.push((node, index, fingerprint, missing));
+    }
+
+    // Materialize added tests only after the complete budget check, before mutating history.
+    let updates: Vec<_> = updates
+        .into_iter()
+        .map(|(node, index, fingerprint, missing)| {
+            let added = missing
+                .into_iter()
+                .map(|(endpoint, notes)| Retest {
+                    endpoint: endpoint.clone(),
+                    row: None,
+                    notes: notes.to_vec(),
+                    rerun: false,
+                })
+                .collect::<Vec<_>>();
+            (node, index, fingerprint, added)
+        })
+        .collect();
+    for (node, index, fingerprint, added) in updates {
+        if let Some(idx) = index {
+            if node.name.is_some() {
+                record.nodes[idx].name.clone_from(&node.name);
+            }
+            for test in &mut record.retests[idx] {
+                if endpoints.contains(&test.endpoint) {
+                    test.rerun = true;
+                }
+            }
+            record.retests[idx].extend(added);
+        } else {
+            record.nodes.push(NodeRef {
+                default_port: node.port,
+                fingerprint,
+                name: node.name.clone(),
+            });
+            record.retests.push(added);
+        }
+    }
+    Ok(())
 }
 
 pub fn resume(
@@ -1408,19 +1473,38 @@ pub fn run_favorites_xray(
     emit: impl Fn(Event) + Sync,
     on_row_done: impl Fn(Endpoint, FavoriteXray) -> Result<()> + Sync,
 ) -> Result<BTreeMap<Endpoint, Vec<FavoriteXray>>> {
-    let selected: Vec<Endpoint> = {
-        let mut seen = BTreeSet::new();
-        endpoints
-            .iter()
-            .filter(|ep| seen.insert((*ep).clone()))
-            .cloned()
-            .collect()
-    };
-    if selected.is_empty() {
+    if endpoints.is_empty() {
         return Err("请先添加或勾选要测速的入口".into());
     }
     let nodes = parse_nodes(node_text, engine)?;
     let options = xray::Options::parse(settings)?;
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::new();
+    for endpoint in endpoints {
+        if seen.insert(endpoint) {
+            if selected.len() == MAX_XRAY_TESTS / nodes.len() {
+                return Err(xray_combination_limit().into());
+            }
+            selected.push(endpoint);
+        }
+    }
+    let notes_by_endpoint: HashMap<_, _> = entries
+        .iter()
+        .filter(|entry| seen.contains(&entry.endpoint))
+        .map(|entry| (&entry.endpoint, &entry.notes))
+        .collect();
+    let mut note_budget = MAX_XRAY_NOTE_BYTES;
+    reserve_xray_notes(
+        &mut note_budget,
+        notes_by_endpoint.values().flat_map(|notes| notes.iter()),
+        nodes.len(),
+    )?;
+    let mut config_budget = xray::MAX_BATCH_CONFIG_BYTES;
+    for node in &nodes {
+        node.reserve_batch_config(selected.len(), &mut config_budget)?;
+        reserve_xray_notes(&mut note_budget, node.name.iter(), selected.len())?;
+    }
+    let selected: Vec<_> = selected.into_iter().cloned().collect();
     let unique_ips: BTreeSet<IpAddr> = selected.iter().filter_map(Endpoint::ip).collect();
     let has_domains = selected.iter().any(|ep| !ep.is_ip());
     confirm_network(&unique_ips, has_domains, control, &emit)?;
@@ -1428,16 +1512,14 @@ pub fn run_favorites_xray(
     emit(stage(Stage::PreparingXray));
     control.check()?;
 
-    let notes_by_endpoint: HashMap<Endpoint, Vec<String>> = entries
-        .iter()
-        .map(|entry| (entry.endpoint.clone(), entry.notes.clone()))
-        .collect();
-
     let selected_items: Vec<_> = selected
         .iter()
         .map(|endpoint| CandidateItem {
             endpoint: endpoint.to_string(),
-            notes: notes_by_endpoint.get(endpoint).cloned().unwrap_or_default(),
+            notes: notes_by_endpoint
+                .get(endpoint)
+                .map(|notes| (*notes).clone())
+                .unwrap_or_default(),
         })
         .collect();
     let groups: Vec<_> = nodes
@@ -1589,6 +1671,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn xray_rerun_preflights_only_missing_combinations_and_pending_configs() {
+        let base = "vless://00000000-0000-4000-8000-000000000001@edge.example?type=ws&security=tls";
+        let node =
+            xray::Node::parse(&format!("{base}&path=/{}#original", "a".repeat(8192))).unwrap();
+        let node_ref = NodeRef {
+            default_port: node.port,
+            fingerprint: node.fingerprint(),
+            name: node.name.clone(),
+        };
+        let tests: Vec<_> = (1..MAX_XRAY_TESTS)
+            .map(|port| Retest {
+                endpoint: SocketAddr::from(([127, 0, 0, 1], port as u16)).into(),
+                row: None,
+                notes: vec!["original note".into()],
+                rerun: false,
+            })
+            .collect();
+        let chosen = tests[0].endpoint.clone();
+        let selected = BTreeSet::from([chosen.clone()]);
+        let another = BTreeSet::from([chosen.clone(), tests[1].endpoint.clone()]);
+        let mut record = Record::new_xray(HashMap::new(), vec![node_ref], vec![tests]);
+        let similar = xray::Node::parse(&format!("{base}&path=/other#similar")).unwrap();
+        let nodes = [node, similar];
+
+        assert_eq!(
+            prepare_xray_rerun(&mut record, &another, &nodes)
+                .unwrap_err()
+                .to_string(),
+            xray_combination_limit()
+        );
+        assert_eq!(record.nodes.len(), 1);
+        assert!(!record.retests[0][0].rerun);
+
+        record.retests[0][0].notes = vec!["a".repeat(MAX_XRAY_NOTE_BYTES / 2)];
+        assert!(
+            prepare_xray_rerun(&mut record, &selected, &nodes)
+                .unwrap_err()
+                .to_string()
+                .contains("备注过长")
+        );
+        assert!(!record.retests[0][0].rerun);
+        record.retests[0][0].notes = vec!["original note".into()];
+
+        prepare_xray_rerun(&mut record, &selected, &nodes).unwrap();
+        assert_eq!(record.nodes.len(), 2);
+        assert!(record.retests[0][0].rerun);
+        assert!(!record.retests[0][1].rerun);
+        assert_eq!(record.retests[1][0].endpoint, chosen);
+        assert_eq!(record.retests[1][0].notes, ["original note"]);
+    }
+
+    #[test]
+    fn favorites_xray_preflights_combinations_notes_and_configs_before_events() {
+        let base = "vless://00000000-0000-4000-8000-000000000001@edge.example?type=ws&security=tls";
+        let two_nodes = format!("{base}\n{base}&path=/other");
+        let endpoints: Vec<Endpoint> = (1..=MAX_XRAY_TESTS)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port as u16)).into())
+            .collect();
+        let favorite = FavoriteEntry {
+            endpoint: endpoints[0].clone(),
+            notes: vec!["a".repeat(MAX_XRAY_NOTE_BYTES / 2 + 1)],
+            xray: Vec::new(),
+            saved_at: 0,
+        };
+        let error = |entries: &[FavoriteEntry], selected: &[Endpoint], nodes: &str| {
+            run_favorites_xray(
+                entries,
+                selected,
+                nodes,
+                &HashMap::new(),
+                &std::env::current_exe().unwrap(),
+                &Control::default(),
+                |_| panic!("oversized favorites plan emitted an event"),
+                |_, _| panic!("oversized favorites plan checkpointed a row"),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(error(&[], &endpoints, &two_nodes), xray_combination_limit());
+        assert!(
+            error(
+                &[favorite],
+                &[endpoints[0].clone(), endpoints[0].clone()],
+                &two_nodes
+            )
+            .contains("备注过长")
+        );
+        let large_config = format!("{base}&path=/{}", "a".repeat(8192));
+        assert!(error(&[], &endpoints, &large_config).contains("Xray 配置过大"));
+    }
+
+    #[test]
     fn row_contract_and_favorite_identity() {
         assert_eq!(
             serde_json::to_value(RowEvent::RouteWarning {
@@ -1662,17 +1836,25 @@ mod tests {
             ports: candidates::CfstPorts::default(),
             settings: HashMap::new(),
         };
-        let Err(error) = run(
-            request("https://example.invalid/ips\nnot an IP"),
-            || panic!("invalid input started a task"),
-            &root,
-            &control,
-            |_| panic!("preflight must not run for invalid input"),
-        ) else {
-            panic!("invalid input was accepted");
-        };
-        assert!(error.to_string().contains("第 2 行"));
-        assert!(!root.exists());
+        for (input, expected) in [
+            ("https://example.invalid/ips\nnot an IP", "第 2 行"),
+            (
+                "127.0.0.1\n[::1]:65535",
+                "第 2 行：CFST 不支持测速端口 65535",
+            ),
+        ] {
+            let Err(error) = run(
+                request(input),
+                || panic!("invalid input started a task"),
+                &root,
+                &control,
+                |_| panic!("preflight must not run for invalid input"),
+            ) else {
+                panic!("invalid input was accepted");
+            };
+            assert!(error.to_string().contains(expected));
+            assert!(!root.exists());
+        }
 
         let events = Mutex::new(Vec::new());
         assert!(

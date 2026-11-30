@@ -33,6 +33,8 @@ pub enum Status {
     Interrupted,
     Failed,
     Completed,
+    #[serde(skip_deserializing)]
+    Archived,
 }
 
 impl Status {
@@ -220,6 +222,7 @@ impl Record {
                             node_fingerprint: None,
                             node: None,
                             node_name: None,
+                            archive_port: None,
                             cfst,
                             xray: Vec::new(),
                         }]
@@ -247,6 +250,7 @@ impl Record {
                         node_fingerprint: Some(node.fingerprint.clone()),
                         node: Some(idx + 1),
                         node_name: node.name.clone(),
+                        archive_port: None,
                         cfst: Vec::new(),
                         xray,
                     }
@@ -488,18 +492,144 @@ pub fn load(root: &Path, id: &str) -> Result<Record> {
     Ok(record)
 }
 
+#[derive(Deserialize)]
+struct Header {
+    version: u32,
+    #[serde(default, deserialize_with = "present_kind")]
+    kind: Option<Kind>,
+    status: Status,
+}
+
+// A missing kind identifies the old v1 format; a malformed kind does not.
+fn present_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Kind>, D::Error> {
+    Kind::deserialize(deserializer).map(Some)
+}
+
+impl Header {
+    fn read(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_reader(record_reader(path)?)?)
+    }
+
+    fn is_legacy(&self) -> bool {
+        self.version == VERSION && self.kind.is_none()
+    }
+}
+
+// Decode the saved scores only. The old mixed plan is never used by load().
+#[derive(Deserialize)]
+struct LegacyRecord {
+    settings: HashMap<String, String>,
+    scans: Vec<Scan>,
+    nodes: Vec<NodeRef>,
+    retests: Option<Vec<Vec<LegacyRetest>>>,
+}
+
+#[derive(Deserialize)]
+struct LegacyRetest {
+    row: Option<Row>,
+}
+
+impl LegacyRecord {
+    fn read(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_reader(record_reader(path)?)?)
+    }
+
+    fn kinds(&self) -> impl Iterator<Item = Kind> {
+        [
+            (!self.scans.is_empty()).then_some(Kind::Cfst),
+            (!self.nodes.is_empty()
+                && self
+                    .retests
+                    .as_ref()
+                    .is_some_and(|tests| tests.iter().any(|node| !node.is_empty())))
+            .then_some(Kind::Xray),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn detail(self, kind: Kind) -> Detail {
+        let download = self
+            .settings
+            .get("download")
+            .is_some_and(|value| value == "yes");
+        let (groups, cfst_progress, xray_progress) = match kind {
+            Kind::Cfst => {
+                let progress = [
+                    self.scans.iter().map(Scan::done_end).sum(),
+                    self.scans.iter().map(|scan| scan.items.len()).sum(),
+                ];
+                let mut by_port = BTreeMap::<_, Vec<_>>::new();
+                for scan in self.scans {
+                    by_port.entry(scan.default_port).or_default().extend(
+                        scan.batches
+                            .into_iter()
+                            .filter_map(|batch| batch.rows)
+                            .flatten(),
+                    );
+                }
+                let groups = by_port
+                    .into_iter()
+                    .map(|(port, mut cfst)| {
+                        sort_cfst(&mut cfst, download);
+                        Group {
+                            node: None,
+                            node_fingerprint: None,
+                            node_name: None,
+                            archive_port: Some(port),
+                            cfst,
+                            xray: Vec::new(),
+                        }
+                    })
+                    .collect();
+                (groups, progress, None)
+            }
+            Kind::Xray => {
+                let mut groups = Vec::new();
+                let mut progress = [0, 0];
+                let mut retests = self.retests.unwrap_or_default().into_iter();
+                for (idx, node) in self.nodes.into_iter().enumerate() {
+                    let tests = retests.next().unwrap_or_default();
+                    progress[1] += tests.len();
+                    let mut xray: Vec<_> = tests
+                        .into_iter()
+                        .filter_map(|test| test.row.map(Into::into))
+                        .collect();
+                    progress[0] += xray.len();
+                    xray::sort_results(&mut xray);
+                    groups.push(Group {
+                        node: Some(idx + 1),
+                        node_fingerprint: Some(node.fingerprint),
+                        node_name: None,
+                        archive_port: None,
+                        cfst: Vec::new(),
+                        xray,
+                    });
+                }
+                (groups, [0, 0], Some(progress))
+            }
+        };
+        Detail {
+            kind,
+            status: Status::Archived,
+            settings: self.settings,
+            groups,
+            download,
+            rounds: xray::DEFAULT_ROUNDS,
+            cfst_progress,
+            xray_progress,
+        }
+    }
+}
+
 pub fn list(root: &Path, kind_filter: Option<Kind>) -> Result<Vec<Entry>> {
     match fs::symlink_metadata(root) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Ok(meta) if meta.is_dir() => (),
         Ok(_) => return Err("测速历史目录无效".into()),
         Err(e) => return Err(e.into()),
-    }
-    #[derive(Deserialize)]
-    struct Header {
-        version: u32,
-        kind: Kind,
-        status: Status,
     }
     let mut records = Vec::new();
     for file in fs::read_dir(root)? {
@@ -509,16 +639,26 @@ pub fn list(root: &Path, kind_filter: Option<Kind>) -> Result<Vec<Entry>> {
         let file_type = file.file_type()?;
         if file_type.is_file()
             && let Some(id) = name.strip_suffix(".json")
-            && let Ok(header) = record_reader(&file.path())
-                .and_then(|file| Ok(serde_json::from_reader::<_, Header>(file)?))
+            && let Ok(header) = Header::read(&file.path())
             && header.version == VERSION
-            && kind_filter.is_none_or(|k| k == header.kind)
-            && let Some(entry) = Entry::parse(id, header.kind, header.status.in_history())
         {
-            records.push(entry);
+            let mut add = |kind, status| {
+                if kind_filter.is_none_or(|filter| filter == kind)
+                    && let Some(entry) = Entry::parse(id, kind, status)
+                {
+                    records.push(entry);
+                }
+            };
+            if let Some(kind) = header.kind {
+                add(kind, header.status.in_history());
+            } else if let Ok(legacy) = LegacyRecord::read(&file.path()) {
+                for kind in legacy.kinds() {
+                    add(kind, Status::Archived);
+                }
+            }
         }
     }
-    records.sort_unstable_by(|a, b| b.id.cmp(&a.id));
+    records.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(records)
 }
 
@@ -535,8 +675,25 @@ pub struct Detail {
     xray_progress: Option<[usize; 2]>,
 }
 
-pub fn read(root: &Path, id: &str) -> Result<Detail> {
-    let record = load(root, id)?;
+pub fn read(root: &Path, id: &str, kind: Option<Kind>) -> Result<Detail> {
+    let record = match load(root, id) {
+        Ok(record) => record,
+        Err(err) => {
+            let path = json_path(root, id)?;
+            if !Header::read(&path).is_ok_and(|header| header.is_legacy()) {
+                return Err(err);
+            }
+            let legacy = LegacyRecord::read(&path)?;
+            let kind = legacy
+                .kinds()
+                .find(|view| kind.is_none_or(|kind| *view == kind))
+                .ok_or("此归档没有该类型的测速记录")?;
+            return Ok(legacy.detail(kind));
+        }
+    };
+    if kind.is_some_and(|kind| kind != record.kind) {
+        return Err("测速历史类型不符".into());
+    }
     let rounds = match record.kind {
         Kind::Xray => xray::Options::parse(&record.settings)
             .map(|o| o.rounds)
@@ -601,6 +758,9 @@ pub fn delete(root: &Path, id: &str) -> Result<()> {
     if !fs::symlink_metadata(&path)?.is_file() {
         return Err("测速历史文件无效".into());
     }
+    if Header::read(&path).is_ok_and(|header| header.is_legacy()) {
+        return Err("旧版测速归档为只读，不能删除".into());
+    }
     fs::remove_file(path)?;
     Ok(())
 }
@@ -608,6 +768,125 @@ pub fn delete(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_v1_mixed_and_pending_archives_preserve_saved_scores_and_bytes() {
+        use serde_json::json;
+
+        let dir = PrivateDir::new(std::env::temp_dir().join(Uuid::new_v4().to_string())).unwrap();
+        let root = dir.path();
+        let mixed_id = "20261130T100000.000Z-0123456789abcdef0123456789abcdef";
+        let pending_id = "20261130T100001.000Z-0123456789abcdef0123456789abcdef";
+        let row = |endpoint: &str, sent: u32, latency: f64, speed: Option<f64>, note: &str| {
+            json!({
+                "endpoint": endpoint, "sent": sent, "received": sent, "loss": 0.0,
+                "latency": latency, "latency_min": latency, "latency_max": latency,
+                "speed": speed, "colo": "HKG", "notes": [note]
+            })
+        };
+        let a = "192.0.2.1:443";
+        let b = "192.0.2.2:443";
+        let c = "192.0.2.3:8443";
+        let mut old = json!({
+            "version": 1, "status": "paused", "settings": {"download": "yes"},
+            "inheritedPort": null, "sourceId": null,
+            "scans": [
+                {
+                    "default_port": 443, "port": 443, "next_size": 2,
+                    "items": [{"endpoint": a, "notes": ["original"]}, {"endpoint": b, "notes": ["second"]}],
+                    "batches": [{"end": 2, "rows": [row(a, 4, 11.0, Some(4.0), "original"), row(b, 4, 20.0, Some(3.0), "second")]}]
+                },
+                {
+                    "default_port": 8443, "port": 443, "next_size": 1,
+                    "items": [{"endpoint": a, "notes": ["original"]}],
+                    "batches": [{"end": 1, "rows": [row(a, 4, 15.0, Some(9.0), "original")]}]
+                },
+                {
+                    "default_port": 8443, "port": 8443, "next_size": 1,
+                    "items": [{"endpoint": c, "notes": ["other port"]}],
+                    "batches": [{"end": 1, "rows": [row(c, 4, 30.0, Some(2.0), "other port")]}]
+                }
+            ],
+            "nodes": [{"default_port": 443, "fingerprint": "first-node"}, {"default_port": 8443, "fingerprint": "second-node"}],
+            "retests": [
+                [{"endpoint": a, "row": row(a, 3, 50.0, None, "original")}, {"endpoint": b, "row": null}],
+                [{"endpoint": a, "row": null}, {"endpoint": c, "row": row(c, 3, 80.0, None, "other port")}]
+            ]
+        });
+        let mixed_path = root.join(format!("{mixed_id}.json"));
+        let mixed_bytes = format!("{}\n", serde_json::to_string_pretty(&old).unwrap());
+        fs::write(&mixed_path, &mixed_bytes).unwrap();
+        old["retests"] = serde_json::Value::Null;
+        old["scans"][2]["batches"][0]["rows"] = serde_json::Value::Null;
+        let pending_path = root.join(format!("{pending_id}.json"));
+        let pending_bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&pending_path, &pending_bytes).unwrap();
+
+        let entries = list(root, None).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|entry| entry.status == Status::Archived));
+        assert_eq!(list(root, Some(Kind::Cfst)).unwrap().len(), 2);
+        let xray_entries = list(root, Some(Kind::Xray)).unwrap();
+        assert_eq!(xray_entries.len(), 1);
+        assert_eq!(xray_entries[0].id, mixed_id);
+
+        let cfst = read(root, mixed_id, None).unwrap();
+        assert_eq!(cfst.kind, Kind::Cfst);
+        assert_eq!(cfst.status, Status::Archived);
+        assert!(cfst.download);
+        assert_eq!(cfst.cfst_progress, [4, 4]);
+        assert_eq!(cfst.groups.len(), 2);
+        assert!(cfst.groups.iter().all(|group| group.xray.is_empty()));
+        for (group, (port, endpoints, latency, speed)) in cfst
+            .groups
+            .iter()
+            .zip([(443, [a, b], 11.0, 4.0), (8443, [a, c], 15.0, 9.0)])
+        {
+            assert_eq!(group.archive_port, Some(port));
+            assert_eq!(
+                group
+                    .cfst
+                    .iter()
+                    .map(|row| row.endpoint.to_string())
+                    .collect::<Vec<_>>(),
+                endpoints
+            );
+            assert_eq!(
+                (group.cfst[0].latency, group.cfst[0].speed),
+                (Some(latency), Some(speed))
+            );
+            assert_eq!(group.cfst[0].notes, ["original"]);
+        }
+
+        let xray = read(root, mixed_id, Some(Kind::Xray)).unwrap();
+        assert_eq!(xray.status, Status::Archived);
+        assert_eq!(xray.xray_progress, Some([2, 4]));
+        assert_eq!(xray.groups.len(), 2);
+        assert!(xray.groups.iter().all(|group| group.cfst.is_empty()));
+        assert_eq!(
+            xray.groups[0].node_fingerprint.as_deref(),
+            Some("first-node")
+        );
+        assert_eq!(xray.groups[0].xray.len(), 1);
+        assert_eq!(xray.groups[0].xray[0].notes, ["original"]);
+        assert_eq!(xray.groups[0].xray[0].latency, Some(50.0));
+        assert_eq!(
+            xray.groups[1].node_fingerprint.as_deref(),
+            Some("second-node")
+        );
+        assert_eq!(xray.groups[1].xray[0].endpoint.to_string(), c);
+
+        let pending = read(root, pending_id, Some(Kind::Cfst)).unwrap();
+        assert_eq!(pending.cfst_progress, [3, 4]);
+        assert_eq!(pending.groups[0].cfst.len(), 2);
+        assert!(read(root, pending_id, Some(Kind::Xray)).is_err());
+        for id in [mixed_id, pending_id] {
+            assert!(load(root, id).is_err());
+            assert!(delete(root, id).is_err());
+        }
+        assert_eq!(fs::read(mixed_path).unwrap(), mixed_bytes.as_bytes());
+        assert_eq!(fs::read(pending_path).unwrap(), pending_bytes);
+    }
 
     #[test]
     fn deletes_only_the_selected_xray_result_and_keeps_empty_history() {
@@ -657,11 +936,11 @@ mod tests {
         assert!(groups[0].xray.is_empty());
         assert_eq!(groups[1].node, Some(2));
         assert_eq!(groups[1].xray[0].endpoint, endpoint);
-        assert_eq!(read(root, &id).unwrap().xray_progress, Some([1, 1]));
+        assert_eq!(read(root, &id, None).unwrap().xray_progress, Some([1, 1]));
         assert!(delete_xray_result(root, &id, 1, &endpoint).is_err());
 
         delete_xray_result(root, &id, 2, &endpoint).unwrap();
-        let detail = read(root, &id).unwrap();
+        let detail = read(root, &id, Some(Kind::Xray)).unwrap();
         assert_eq!(detail.status, Status::Completed);
         assert_eq!(detail.xray_progress, Some([0, 0]));
         assert!(detail.groups.iter().all(|group| group.xray.is_empty()));

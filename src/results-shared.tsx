@@ -1,3 +1,4 @@
+import { Toast } from '@base-ui/react/toast'
 import { cn } from 'cn'
 import { AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Info } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -21,6 +22,7 @@ export type RowFeedbackItem = {
 }
 
 export function useCopyFeedback() {
+  const { add } = Toast.useToastManager()
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const copyTimer = useRef<number | undefined>(undefined)
 
@@ -31,15 +33,16 @@ export function useCopyFeedback() {
     [],
   )
 
-  function copyValue(key: string, text: string) {
-    void navigator.clipboard.writeText(text).then(
-      () => {
-        setCopiedKey(key)
-        if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current)
-        copyTimer.current = window.setTimeout(() => setCopiedKey(null), 1500)
-      },
-      () => {},
-    )
+  async function copyValue(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedKey(key)
+      if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => setCopiedKey(null), 1500)
+    } catch {
+      setCopiedKey(null)
+      add({ title: '无法写入剪贴板', type: 'error' })
+    }
   }
 
   return { copiedKey, copyValue }

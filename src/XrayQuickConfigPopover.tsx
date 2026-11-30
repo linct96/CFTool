@@ -8,19 +8,10 @@ import { defaultXraySettings, defaultXrayUrl, xrayNumberSettings } from '@/xray-
 import type { XraySettingsDraft } from '@/xray-settings-schema'
 import type { XraySettingsForm } from '@/use-xray-settings-form'
 
-export function formatXraySummary(values: XraySettingsDraft) {
-  const rounds =
-    values.rounds != null && !Number.isNaN(values.rounds)
-      ? values.rounds
-      : defaultXraySettings.rounds
-  const parallel =
-    values.parallel != null && !Number.isNaN(values.parallel)
-      ? values.parallel
-      : defaultXraySettings.parallel
-  const timeout =
-    values.timeout != null && !Number.isNaN(values.timeout)
-      ? values.timeout
-      : defaultXraySettings.timeout
+export function formatXraySummary(values: XraySettingsDraft | Record<string, string>) {
+  const rounds = Number(values.rounds) || defaultXraySettings.rounds
+  const parallel = Number(values.parallel) || defaultXraySettings.parallel
+  const timeout = Number(values.timeout) || defaultXraySettings.timeout
   return `${rounds} 轮 · ${parallel} 路 · ${timeout}s`
 }
 

@@ -159,15 +159,24 @@ export function rowProbeKey({ kind, endpoint, node }: RowProbe) {
   return `${node}:${endpoint}:${kind}`
 }
 
+type CfstRow = ProbeRow & { archive_port?: number }
+
+export function cfstRowKey({ archive_port, endpoint }: CfstRow) {
+  return archive_port === undefined ? endpoint : `${archive_port}/${endpoint}`
+}
+
 export function projectCfstResults(
   groups: ProbeGroup[] | undefined,
   live: LiveProbeState | undefined,
-  unmeasuredDownloads?: ReadonlySet<string>,
 ) {
   const source = live ? snapshotLiveGroups(live) : (groups ?? [])
-  const rows = source
-    .flatMap(({ node, cfst }) => (node === null ? cfst : []))
-    .map((row) => (unmeasuredDownloads?.has(row.endpoint) ? { ...row, speed: null } : row))
+  const rows = source.flatMap(({ node, cfst, archive_port }): CfstRow[] =>
+    node !== null
+      ? []
+      : archive_port === undefined
+        ? cfst
+        : cfst.map((row) => ({ ...row, archive_port })),
+  )
 
   const coloCounts = new Map<string, number>()
   let bestKey: string | null = null
@@ -180,7 +189,7 @@ export function projectCfstResults(
     if (row.received === row.sent) zeroLossCount += 1
     if (row.latency != null && row.latency < bestLatency) {
       bestLatency = row.latency
-      bestKey = row.endpoint
+      bestKey = cfstRowKey(row)
       bestColo = row.colo
     }
   }

@@ -1,6 +1,10 @@
 use crate::StoredInput;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::{
+    fs::{self, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
 use tauri::{AppHandle, Manager};
 
 type Config = Map<String, Value>;
@@ -28,6 +32,16 @@ fn section<'a>(config: &'a Config, key: &str) -> Result<Option<&'a Config>, Stri
 }
 
 fn write_section(dir: &Path, key: &str, settings: Config) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    // Lock a stable path; CONFIG.write replaces the config file itself.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(".config.lock"))
+        .map_err(|err| err.to_string())?;
+    lock.lock().map_err(|err| err.to_string())?;
     let mut config = read_config(dir)?;
     section(&config, key)?;
     config.insert(key.into(), Value::Object(settings));
@@ -83,7 +97,7 @@ pub async fn save_xray_settings(app: AppHandle, settings: String) -> Result<(), 
 mod tests {
     use super::*;
     use crate::process::PrivateDir;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{os::unix::fs::PermissionsExt, sync::Barrier};
 
     #[test]
     fn persists_cfst_and_xray_settings_without_overwriting_other_sections() {
@@ -106,10 +120,17 @@ mod tests {
         let first = serde_json::from_str(r#"{"mode":"http","n":42,"tp":null}"#).unwrap();
         write_section(dir, "cfst", first).unwrap();
         let second: Config = serde_json::from_str(r#"{"mode":"tcp","n":100,"tp":null}"#).unwrap();
-        write_section(dir, "cfst", second.clone()).unwrap();
         let xray: Config =
             serde_json::from_str(r#"{"rounds":5,"timeout":10,"parallel":6}"#).unwrap();
-        write_section(dir, "xray", xray.clone()).unwrap();
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                write_section(dir, "cfst", second.clone()).unwrap();
+            });
+            start.wait();
+            write_section(dir, "xray", xray.clone()).unwrap();
+        });
         let config = read_config(dir).unwrap();
         assert_eq!(section(&config, "cfst").unwrap(), Some(&second));
         assert_eq!(section(&config, "xray").unwrap(), Some(&xray));

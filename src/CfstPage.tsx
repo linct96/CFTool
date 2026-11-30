@@ -4,9 +4,15 @@ import { useState } from 'react'
 import { CfstResults } from '@/CfstResults'
 import { CfstSourcesSheet } from '@/CfstSourcesSheet'
 import { NetworkPromptDialog } from '@/NetworkPromptDialog'
-import { ProbeHistory, canResumeHistory, historyDate, historyStatusLabels } from '@/ProbeHistory'
+import {
+  ProbeHistory,
+  canResumeHistory,
+  formatHistoryDate,
+  historyStatusLabels,
+} from '@/ProbeHistory'
 import type { HistoryReplay } from '@/ProbeHistory'
 import type { ProbeBarTone, ProbeStatusBarConfig } from '@/ProbeStatusBar'
+import { formatCfstSummary } from '@/QuickConfigPopover'
 import { defaultCfstSettings, toProbeSettings } from '@/cfst-settings-schema'
 import type { CfstSettingsDraft } from '@/cfst-settings-schema'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -51,6 +57,7 @@ export function useCfstView({
   visible,
   onCloseQuickConfig,
   onOpenSettings,
+  xrayTargetsBlocked,
   onSendToXray,
 }: {
   desktop: boolean
@@ -63,6 +70,7 @@ export function useCfstView({
   visible: boolean
   onCloseQuickConfig: () => void
   onOpenSettings: () => void
+  xrayTargetsBlocked: boolean
   onSendToXray: (entries: string[], autoStart: boolean) => void
 }) {
   const { form: settingsForm, status: settingsStatus } = cfstSettings
@@ -96,15 +104,13 @@ export function useCfstView({
     endpoint: string
     download: boolean
   } | null>(null)
-  const [unmeasuredDownloads, setUnmeasuredDownloads] = useState<
-    ReadonlyMap<string, ReadonlySet<string>>
-  >(new Map())
   const [rowFeedback, setRowFeedback] = useState<{
     id: string
     item: RowFeedbackItem
   } | null>(null)
   const [historyError, setHistoryError] = useState('')
   const [historyStatus, setHistoryStatus] = useState('')
+  const [runSummary, setRunSummary] = useState<string | null>(null)
   const [pausable, setPausable] = useState(false)
   const [progressRatio, setProgressRatio] = useState<[number, number] | null>(null)
   const [status, setStatus] = useState('')
@@ -115,7 +121,7 @@ export function useCfstView({
   const roundBlocked = running || otherBusy || !desktop || updating
   const cannotStart = roundBlocked || settingsBlocked || ipStorage.blocked || !ipList.trim()
   const replayDeletePending = history !== null && pendingHistoryDeletes.has(history.entry.id)
-  const handoffBlocked = otherBusy || updating
+  const handoffBlocked = otherBusy || updating || xrayTargetsBlocked
   const startLabel = updating ? '组件更新中…' : result ? '开始新初筛' : '开始初筛'
 
   function closeSourcesSheet() {
@@ -134,6 +140,7 @@ export function useCfstView({
 
   function finishOperation(id: string) {
     controller.finish(id)
+    setRunSummary(null)
     setLive(null)
     setPausable(false)
     setProgressRatio(null)
@@ -174,6 +181,7 @@ export function useCfstView({
     setHistory(null)
     setProgressRatio(null)
     setStatus('正在准备 CFST 初筛…')
+    setRunSummary(formatCfstSummary({ ...values, n: values.n ?? defaultCfstSettings.n }))
     setError(null)
 
     const download = settings.download === 'yes'
@@ -324,19 +332,6 @@ export function useCfstView({
         download,
         progress,
       })
-      if (download && response) {
-        const unmeasured = response.groups === null
-        setUnmeasuredDownloads((previous) => {
-          const endpoints = new Set(previous.get(id))
-          if (unmeasured) endpoints.add(endpoint)
-          else if (!endpoints.delete(endpoint)) return previous
-
-          const next = new Map(previous)
-          if (endpoints.size) next.set(id, endpoints)
-          else next.delete(id)
-          return next
-        })
-      }
       if (response?.groups) {
         replaceSavedGroups(id, response.groups)
         setRowFeedback(null)
@@ -344,7 +339,7 @@ export function useCfstView({
       } else if (response) {
         report(
           `${label}未通过`,
-          download ? '未测得有效下载速度。' : 'CFST 未返回合格结果，原成绩未变。',
+          download ? '未测得有效下载速度，原成绩未变。' : 'CFST 未返回合格结果，原成绩未变。',
         )
       } else {
         report('已取消重测', '已保留上次成绩。')
@@ -373,7 +368,6 @@ export function useCfstView({
               stop: stopProbe,
             }
           : undefined,
-      unmeasuredDownloads: unmeasuredDownloads.get(id),
       feedback: rowFeedback?.id === id ? rowFeedback.item : undefined,
     }
   }
@@ -479,12 +473,6 @@ export function useCfstView({
           setHistoryStatus('')
         }}
         onDelete={(id) => {
-          setUnmeasuredDownloads((previous) => {
-            if (!previous.has(id)) return previous
-            const next = new Map(previous)
-            next.delete(id)
-            return next
-          })
           deleted(id)
           if (result?.historyId === id) {
             setSelectedEndpoints(new Set())
@@ -512,6 +500,9 @@ export function useCfstView({
 
   return {
     toolbarActions,
+    runSummary: rowRetest
+      ? `${rowRetest.download ? '重测下载' : '重测延迟'} · ${rowRetest.endpoint}`
+      : runSummary,
     overlay: sourcesOpen || historyOpen || networkPromptOpen,
     bulkBarVisible,
     inHistoryReplay: history !== null,
@@ -559,7 +550,7 @@ export function useCfstView({
                     className="cfst-replay-time font-mono tabular-nums"
                     dateTime={new Date(history.entry.startedAt).toISOString()}
                   >
-                    {historyDate.format(history.entry.startedAt)}
+                    {formatHistoryDate(history.entry.startedAt)}
                   </time>
                   {canResumeHistory(history.detail.status) && !live && (
                     <span className="cfst-replay-progress text-muted-foreground">
@@ -606,23 +597,27 @@ export function useCfstView({
                 retest={retestFor(history.entry.id, history.detail.status === 'completed')}
                 statusBar={statusBar}
                 emptyTitle={
-                  canResumeHistory(history.detail.status) ? '暂无已保存的初筛结果' : undefined
+                  history.detail.status !== 'completed' ? '暂无已保存的初筛结果' : undefined
                 }
-                selection={{
-                  endpoints: replaySelectedEndpoints,
-                  disabled: running || updating,
-                  handoffDisabled: handoffBlocked,
-                  onSendToXray: handleSend,
-                  change: (endpoint, checked) => {
-                    setReplaySelectedEndpoints((previous) => {
-                      const next = new Set(previous)
-                      if (checked) next.add(endpoint)
-                      else next.delete(endpoint)
-                      return next
-                    })
-                  },
-                  replace: (endpoints) => setReplaySelectedEndpoints(new Set(endpoints)),
-                }}
+                selection={
+                  history.detail.status === 'archived'
+                    ? undefined
+                    : {
+                        endpoints: replaySelectedEndpoints,
+                        disabled: running || updating,
+                        handoffDisabled: handoffBlocked,
+                        onSendToXray: handleSend,
+                        change: (endpoint, checked) => {
+                          setReplaySelectedEndpoints((previous) => {
+                            const next = new Set(previous)
+                            if (checked) next.add(endpoint)
+                            else next.delete(endpoint)
+                            return next
+                          })
+                        },
+                        replace: (endpoints) => setReplaySelectedEndpoints(new Set(endpoints)),
+                      }
+                }
               />
             </section>
           )}

@@ -4,11 +4,11 @@
 
 ## Platform
 
-web
+desktop — macOS Apple Silicon (13.3+) and Debian 13 x86_64
 
 ## Users
 
-macOS (Apple Silicon) power users who tune Cloudflare CDN edge IPs and optional VLESS + Xray proxy routes. Their primary workflow is iterative comparison and tuning: editing candidate IP lists and CFST parameters, running repeated probes, comparing latency/loss/speed across candidates, retesting individual rows, and occasionally checking archived probe history.
+macOS (Apple Silicon) and Debian power users who tune Cloudflare CDN edge IPs and optional VLESS + Xray proxy routes. Their primary workflow is iterative comparison and tuning: editing candidate IP lists and CFST parameters, running repeated probes, comparing latency/loss/speed across candidates, retesting individual rows, and occasionally checking archived probe history.
 
 ## Product Purpose
 
@@ -16,15 +16,15 @@ CFTool is a local desktop utility for screening Cloudflare candidate IPs with CF
 
 ## Positioning
 
-Unlike CLI-only scripts or bloated proxy clients, CFTool pairs local CFST scanning and multi-round Xray HTTPS 204 retesting in one focused, private macOS desktop tool—preserving local inputs, auto-saving validated parameters, showing original IP remarks inline, and letting users retest single rows without polluting saved history.
+Unlike CLI-only scripts or bloated proxy clients, CFTool pairs local CFST scanning and multi-round Xray HTTPS 204 retesting in one focused, private desktop tool—preserving local inputs, auto-saving validated parameters, showing original IP remarks inline, and letting users retest single rows without polluting saved history.
 
 ## Operating Context
 
-- Runs as a Tauri 2 macOS desktop app (`920×600` default window, `640×440` minimum) with macOS overlay titlebar and native traffic light controls.
+- Runs as a Tauri 2 desktop app (`920×600` default window, `640×440` minimum) with a macOS overlay titlebar and native traffic lights; Debian uses its native titlebar.
 - Tech stack stays consistent: Tauri 2 + Rust, React 19, TypeScript, Vite, Tailwind CSS v4, shadcn/ui (Base UI), TanStack Form + Zod.
 - Outer window chrome & sidebar layout are preserved: 44px drag header + 48px left icon navigation rail (`优选` at top, `设置` at bottom) + rounded top-left `<main>` container (`rounded-tl-2xl border-t border-l`).
-- Two-module top-level structure is preserved: **优选 (Probe)** and **设置 (Settings: CFST 参数 + 依赖工具)**, keeping drafts and in-flight probes or engine updates mounted across page switches.
-- Local-first persistence: `ip-list.txt`, `nodes.txt`, `config.json`, `history/<utc>/result.csv`, and downloaded `cfst`/`xray` binaries in user app data without mutating the `.app` bundle.
+- Two top-level pages are preserved: **优选 (CFST 初筛 / Xray 测速 / 收藏)** and **设置 (常规 / Xray 参数 / CFST 参数 / 依赖工具)**, keeping drafts and in-flight probes or engine updates mounted across page switches.
+- Local-first persistence: `ip-list.txt`, `xray-targets.txt`, `nodes.txt`, `config.json`, `favorites.json`, and versioned `history/<id>.json` in per-user app data. macOS engine updates are stored outside the application bundle; Debian ships engines with the package.
 
 ## Brand Commitments
 
@@ -38,7 +38,7 @@ Unlike CLI-only scripts or bloated proxy clients, CFTool pairs local CFST scanni
 - Must work comfortably at `920×600` default and down to `640×440` minimum without cramped split panes or awkward clipping, while respecting the macOS overlay traffic lights (`x: 16, y: 20`).
 - Must support both light and dark modes automatically following system appearance (`prefers-color-scheme`).
 - Copy discipline: zero filler, zero permanent business-rule prose; every visible label, badge, or feedback line must directly assist the current task, data reading, or next action.
-- Core flows to retain: IP list editing & HTTPS subscriptions, built-in IP libraries, optional VLESS node list, TUN/VPN pre-probe route confirmation dialog, streaming progress & cancellation, unified CFST + Xray comparison table with original IP remarks, single and bulk retests saved to the original history (`重测 IP` / `测·重测 Xray`), UTC probe history viewing & deletion, 14-field validated CFST parameter form with mode-dependent disabling, and CFST/Xray engine update check/install/restore.
+- Core flows: IP list editing, HTTPS subscriptions and importable IP libraries; CFST screening; selected CFST endpoint handoff to separate Xray verification; VLESS node and target editing; TUN/VPN confirmation, progress and cancellation; history replay and resume; row-level CFST latency/download retests and single/bulk Xray retests written back to the corresponding history. Preserve remarks, node identities and favorites. Validate probe settings with mode-dependent fields. macOS supports engine update and restore.
 
 ## Product Principles
 

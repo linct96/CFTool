@@ -81,7 +81,7 @@ function Workspace({
   }, [])
 
   function handleSendToXray(entries: string[], autoStart: boolean) {
-    if (entries.length === 0) return
+    if (targetStorage.blocked || entries.length === 0) return
     const { value: nextTargets, added } = appendXrayTargets(targetStorage.value, entries)
     if (added > 0) {
       targetStorage.edit(nextTargets)
@@ -91,7 +91,7 @@ function Workspace({
     setTab('xray')
     if (autoStart) {
       handoffSeq.current += 1
-      setHandoffRun({ id: handoffSeq.current, targetsText: nextTargets })
+      setHandoffRun({ id: handoffSeq.current, targetsText: entries.join('\n') })
     } else {
       add({
         title: added > 0 ? `已加入 ${added} 个待测目标` : '目标已存在 Xray 列表中',
@@ -111,6 +111,7 @@ function Workspace({
     ipStorage,
     onCloseQuickConfig: closeQuickConfig,
     onOpenSettings: () => onOpenSettings('cfst'),
+    xrayTargetsBlocked: targetStorage.blocked,
     onSendToXray: handleSendToXray,
   })
 
@@ -210,9 +211,9 @@ function Workspace({
               open={quickConfigOpen}
               onOpenChange={setQuickConfigOpen}
               disabled={quickConfigDisabled}
-              invalidDraft={cfstSettings.invalidDraft}
-              activeSummary={cfstSummary}
-              loadError={cfstSettings.status.state === 'load-error'}
+              invalidDraft={!cfst.runSummary && cfstSettings.invalidDraft}
+              activeSummary={cfst.runSummary ?? cfstSummary}
+              loadError={!cfst.runSummary && cfstSettings.status.state === 'load-error'}
               onOpenSettings={() => onOpenSettings('cfst')}
             />
           )}
@@ -222,9 +223,9 @@ function Workspace({
               open={quickConfigOpen}
               onOpenChange={setQuickConfigOpen}
               disabled={quickConfigDisabled}
-              invalidDraft={xraySettings.invalidDraft}
-              activeSummary={xraySummary}
-              loadError={xraySettings.status.state === 'load-error'}
+              invalidDraft={!view.runSummary && xraySettings.invalidDraft}
+              activeSummary={view.runSummary ?? xraySummary}
+              loadError={!view.runSummary && xraySettings.status.state === 'load-error'}
               onOpenSettings={() => onOpenSettings('xray')}
             />
           )}

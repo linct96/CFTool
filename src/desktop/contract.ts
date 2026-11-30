@@ -14,6 +14,7 @@ export type ProbeRow = {
 export type ProbeGroup = {
   node: number | null
   node_name?: string
+  archive_port?: number
   cfst: ProbeRow[]
   xray: ProbeRow[]
   node_fingerprint?: string
@@ -66,7 +67,7 @@ export type FavoriteEntry = {
 }
 
 export type HistoryKind = 'cfst' | 'xray'
-export type HistoryStatus = 'interrupted' | 'paused' | 'failed' | 'completed'
+export type HistoryStatus = 'interrupted' | 'paused' | 'failed' | 'completed' | 'archived'
 export type HistoryEntry = {
   id: string
   kind: HistoryKind

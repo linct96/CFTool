@@ -4,6 +4,7 @@ import { createOperationController } from '../src/operation.ts'
 import { createQueue, createWriter } from '../src/write-queue.ts'
 import {
   applyProbeEvents,
+  cfstRowKey,
   filterCfstResults,
   filterXrayResults,
   projectCfstResults,
@@ -221,9 +222,16 @@ test('cfst projection and handoff helper preserve colo, notes, and target dedupl
   const model = projectCfstResults(groups, undefined)
   const view = filterCfstResults(model, '104.', null, true, true, { key: 'default', dir: 'asc' })
   assert.deepEqual(view.visibleSelectable, ['104.16.0.1:443'])
-  const afterUnmeasured = projectCfstResults(groups, undefined, new Set([row.endpoint]))
-  assert.deepEqual(afterUnmeasured.rows, [{ ...row, speed: null }])
-  assert.equal(row.speed, 10)
+  assert.equal(view.sortedRows[0].speed, 10)
+  const archive = projectCfstResults(
+    [
+      { ...groups[0], archive_port: 443 },
+      { ...groups[0], archive_port: 8443, cfst: [{ ...row, latency: 15 }] },
+    ],
+    undefined,
+  )
+  assert.deepEqual(archive.rows.map(cfstRowKey), [`443/${row.endpoint}`, `8443/${row.endpoint}`])
+  assert.equal(archive.bestKey, `8443/${row.endpoint}`)
   const entry = formatCfstHandoffEntry(row)
   assert.equal(entry, '104.16.0.1:443#HKG · 自选')
   const merged = appendXrayTargets('104.16.0.1:443#旧备注\nedge.example', [

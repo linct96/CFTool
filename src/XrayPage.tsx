@@ -3,10 +3,16 @@ import { useStore } from '@tanstack/react-form'
 import { Play, ShieldCheck, Square } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { NetworkPromptDialog } from '@/NetworkPromptDialog'
-import { ProbeHistory, canResumeHistory, historyDate, historyStatusLabels } from '@/ProbeHistory'
+import {
+  ProbeHistory,
+  canResumeHistory,
+  formatHistoryDate,
+  historyStatusLabels,
+} from '@/ProbeHistory'
 import type { HistoryReplay } from '@/ProbeHistory'
 import type { ProbeBarTone, ProbeStatusBarConfig } from '@/ProbeStatusBar'
 import { SourceEditor } from '@/SourceEditor'
+import { formatXraySummary } from '@/XrayQuickConfigPopover'
 import { XrayResults } from '@/XrayResults'
 import type { RowProbeControls } from '@/XrayResults'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -160,6 +166,7 @@ export function useXrayView({
     useProbeRecords()
   const [historyError, setHistoryError] = useState('')
   const [historyStatus, setHistoryStatus] = useState('')
+  const [runSummary, setRunSummary] = useState<string | null>(null)
   const [pausable, setPausable] = useState(false)
   const [progressRatio, setProgressRatio] = useState<[number, number] | null>(null)
   const [status, setStatus] = useState('')
@@ -334,6 +341,7 @@ export function useXrayView({
 
   function finishOperation(id: string) {
     controller.finish(id)
+    setRunSummary(null)
     setLive(null)
     setPausable(false)
     setProgressRatio(null)
@@ -360,6 +368,7 @@ export function useXrayView({
     setProgressRatio(null)
     setError(null)
     setStatus('正在准备 Xray 测速…')
+    setRunSummary(formatXraySummary(settings))
 
     const run = openProbeProgress(session, operationId, {
       labels: xrayStageLabels,
@@ -830,6 +839,7 @@ export function useXrayView({
 
   return {
     toolbarActions,
+    runSummary,
     overlay: sourcesOpen || historyOpen || networkPromptOpen || deleteResult !== null,
     bulkBarVisible,
     inHistoryReplay: history !== null,
@@ -1019,7 +1029,7 @@ export function useXrayView({
                     className="xray-replay-time font-mono tabular-nums"
                     dateTime={new Date(history.entry.startedAt).toISOString()}
                   >
-                    {historyDate.format(history.entry.startedAt)}
+                    {formatHistoryDate(history.entry.startedAt)}
                   </time>
                   {canResumeHistory(history.detail.status) &&
                     !live &&
@@ -1066,7 +1076,7 @@ export function useXrayView({
                 live={live ?? undefined}
                 statusBar={statusBar}
                 emptyTitle={
-                  canResumeHistory(history.detail.status) ? '暂无已保存的测速结果' : undefined
+                  history.detail.status !== 'completed' ? '暂无已保存的测速结果' : undefined
                 }
                 actions={
                   history.detail.status === 'completed'
@@ -1088,12 +1098,16 @@ export function useXrayView({
                 rowControls={rowControlsFor(history.entry.id)}
                 rowUpdates={rowUpdates[history.entry.id]}
                 onDismissFeedback={(keys) => dismissRowFeedback(history.entry.id, keys)}
-                favorites={{
-                  mode: 'toggle',
-                  endpoints: favorites.endpointSet,
-                  disabled: favorites.blocked,
-                  onToggle: toggleFavorite,
-                }}
+                favorites={
+                  history.detail.status === 'archived'
+                    ? undefined
+                    : {
+                        mode: 'toggle',
+                        endpoints: favorites.endpointSet,
+                        disabled: favorites.blocked,
+                        onToggle: toggleFavorite,
+                      }
+                }
               />
             </section>
           )}

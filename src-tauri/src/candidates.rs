@@ -22,6 +22,7 @@ pub struct Candidate {
 const MAX_SUBSCRIPTIONS: usize = 8;
 const MAX_ENTRIES: usize = 1024;
 const MAX_BODY: u64 = 128 * 1024;
+const MAX_EXPANDED_CIDR_NOTE_BYTES: usize = 1024 * 1024;
 
 fn entries(text: &str) -> impl Iterator<Item = (usize, &str, &str)> {
     text.trim_start_matches('\u{feff}')
@@ -107,6 +108,9 @@ fn parse_subscription(body: &str) -> Result<Vec<Candidate>> {
         let (ip, port) = endpoint(entry)
             .filter(|&(ip, _)| public_candidate(ip))
             .ok_or_else(|| format!("订阅内容第 {line} 行不是有效的公网 IP"))?;
+        if port == Some(u16::MAX) {
+            return Err(format!("订阅内容第 {line} 行：CFST 不支持测速端口 65535").into());
+        }
         ips.push(Candidate {
             ip,
             port,
@@ -207,6 +211,8 @@ pub struct Input {
 pub struct PreparedCfst {
     direct: CfstEndpoints,
     derived: CfstEndpoints,
+    sampled_cidrs: BTreeSet<SocketAddr>,
+    networks: BTreeMap<IpNet, BTreeSet<String>>,
     subscriptions: Vec<(usize, Url)>,
     ports: CfstPorts,
     limit: usize,
@@ -218,6 +224,9 @@ pub fn parse(input: &str) -> Result<Input> {
     let mut subscriptions = Vec::new();
     for (line, entry, note) in entries(input) {
         if let Some((ip, port)) = endpoint(entry) {
+            if port == Some(u16::MAX) {
+                return Err(format!("IP 列表第 {line} 行：CFST 不支持测速端口 65535").into());
+            }
             ips.push(Candidate {
                 ip,
                 port,
@@ -281,7 +290,7 @@ fn sample_networks(
     networks: &BTreeMap<IpNet, BTreeSet<String>>,
     ports: &CfstPorts,
     limit: usize,
-) -> CfstEndpoints {
+) -> BTreeSet<SocketAddr> {
     let union = IpNet::aggregate(&networks.keys().copied().collect());
     let mut ranges: Vec<_> = sample(union.into_iter(), limit)
         .map(|network| {
@@ -298,7 +307,7 @@ fn sample_networks(
     // Allocate small ranges first so unused slots go to larger ranges.
     ranges.sort_by_key(|&(span, _, _)| span);
     let mut remaining = limit;
-    let mut sampled = CfstEndpoints::new();
+    let mut sampled = BTreeSet::new();
     for (i, &(span, start, ipv6)) in ranges.iter().enumerate() {
         let share = remaining.div_ceil(ranges.len() - i);
         let count = (share as u128).min(span.saturating_add(1));
@@ -317,14 +326,7 @@ fn sample_networks(
             } else {
                 IpAddr::V4(Ipv4Addr::from(value as u32))
             };
-            sampled.insert(SocketAddr::new(ip, ports.pick(ip)), BTreeSet::new());
-        }
-    }
-    for (network, notes) in networks.iter().filter(|(_, notes)| !notes.is_empty()) {
-        let start = SocketAddr::new(network.network(), 0);
-        let end = SocketAddr::new(network.broadcast(), u16::MAX);
-        for (_, existing) in sampled.range_mut(start..=end) {
-            existing.extend(notes.iter().cloned());
+            sampled.insert(SocketAddr::new(ip, ports.pick(ip)));
         }
     }
     sampled
@@ -336,19 +338,25 @@ impl Input {
         for candidate in self.ips {
             add_candidate(&mut direct, candidate, &ports);
         }
-        let mut direct: CfstEndpoints = sample(direct.into_iter(), limit).collect();
-        let mut derived = if direct.len() < limit {
+        let direct: CfstEndpoints = sample(direct.into_iter(), limit).collect();
+        let sampled_cidrs = if direct.len() < limit {
             sample_networks(&self.networks, &ports, limit)
         } else {
-            CfstEndpoints::new()
+            BTreeSet::new()
         };
-        merge_direct_duplicates(&mut direct, &mut derived);
+        let mut derived = sampled_cidrs
+            .iter()
+            .filter(|endpoint| !direct.contains_key(endpoint))
+            .map(|endpoint| (*endpoint, BTreeSet::new()))
+            .collect::<CfstEndpoints>();
         if self.subscriptions.is_empty() {
             derived = sample(derived.into_iter(), limit - direct.len()).collect();
         }
         PreparedCfst {
             direct,
             derived,
+            sampled_cidrs,
+            networks: self.networks,
             subscriptions: self.subscriptions,
             ports,
             limit,
@@ -397,6 +405,26 @@ impl PreparedCfst {
             self.derived.into_iter(),
             self.limit - self.direct.len(),
         ));
+        // Charge only selected CIDR endpoints, after direct and subscription deduplication.
+        let mut remaining_note_bytes = MAX_EXPANDED_CIDR_NOTE_BYTES;
+        for (network, notes) in self.networks.iter().filter(|(_, notes)| !notes.is_empty()) {
+            let start = SocketAddr::new(network.network(), 0);
+            let end = SocketAddr::new(network.broadcast(), u16::MAX);
+            for (endpoint, existing) in self.direct.range_mut(start..=end) {
+                if !self.sampled_cidrs.contains(endpoint) {
+                    continue;
+                }
+                for note in notes {
+                    if existing.contains(note) {
+                        continue;
+                    }
+                    remaining_note_bytes = remaining_note_bytes
+                        .checked_sub(note.len())
+                        .ok_or("CIDR 展开后的备注过长，请缩短备注或减少候选 IP")?;
+                    existing.insert(note.clone());
+                }
+            }
+        }
         Ok(self.direct)
     }
 }
@@ -664,6 +692,77 @@ mod tests {
                 assert!(range_ports.iter().all(|port| pool.contains(port)));
             }
         }
+    }
+
+    #[test]
+    fn cfst_cidr_expansion_budgets_unique_notes_per_endpoint() {
+        let note = "a".repeat(MAX_EXPANDED_CIDR_NOTE_BYTES / 1024);
+        let input = format!("104.16.0.0/22#{note}\n104.16.0.0/23#{note}");
+        let resolve = |input| {
+            parse(input)?
+                .prepare(CfstPorts::fixed(443), 1024)
+                .resolve(|_, _| unreachable!())
+        };
+        let endpoints = resolve(&input).unwrap();
+        assert_eq!(endpoints.len(), 1024);
+        assert!(
+            endpoints
+                .values()
+                .all(|notes| notes.len() == 1 && notes.contains(&note))
+        );
+
+        let additional = format!("{input}\n104.16.0.0/32#b");
+        assert!(
+            resolve(&additional)
+                .unwrap_err()
+                .to_string()
+                .contains("CIDR 展开后的备注过长")
+        );
+        let with_direct_duplicate = format!("{additional}\n104.16.0.0:443#{note}");
+        assert_eq!(
+            resolve(&with_direct_duplicate).unwrap()[&"104.16.0.0:443".parse().unwrap()].len(),
+            2
+        );
+
+        let long_note = "n".repeat(1025);
+        let mut input = format!("104.16.0.0/22#{long_note}\n");
+        use std::fmt::Write as _;
+        for port in 1..1024 {
+            writeln!(input, "192.0.2.1:{port}").unwrap();
+        }
+        let endpoints = resolve(&input).unwrap();
+        assert_eq!(endpoints.len(), 1024);
+        assert_eq!(
+            endpoints
+                .values()
+                .filter(|notes| notes.contains(&long_note))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn cfst_rejects_port_65535_on_the_input_line_but_xray_keeps_it() {
+        let body = "# comment\n[2606:4700::1]:65535 # unsupported by CFST";
+        assert!(
+            matches!(parse(body), Err(err) if err.to_string().contains("IP 列表第 2 行：CFST 不支持测速端口 65535"))
+        );
+        let subscription = "https://example.invalid/list";
+        let error = parse(subscription)
+            .unwrap()
+            .prepare(CfstPorts::fixed(443), 1)
+            .resolve(|_, _| Ok(body.into()))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "IP 列表第 1 行：订阅内容第 2 行：CFST 不支持测速端口 65535"
+        );
+        let targets = parse_xray_targets(&format!("104.16.0.1:65535\n{subscription}"))
+            .unwrap()
+            .resolve(|_, _| Ok(body.into()))
+            .unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.keys().all(|(_, port)| *port == Some(u16::MAX)));
     }
 
     #[test]

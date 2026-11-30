@@ -22,13 +22,19 @@ export const historyStatusLabels = {
   paused: '已暂停',
   failed: '未完成',
   completed: '已完成',
+  archived: '旧版归档 · 只读',
 }
 
 export type HistoryReplay = { entry: HistoryEntry; detail: HistoryDetail }
-export const historyDate = new Intl.DateTimeFormat('zh-CN', {
+const historyDate = new Intl.DateTimeFormat('zh-CN', {
   dateStyle: 'medium',
   timeStyle: 'medium',
+  timeZone: 'UTC',
 })
+
+export function formatHistoryDate(startedAt: number) {
+  return `${historyDate.format(startedAt)} UTC`
+}
 
 export function canResumeHistory(status: HistoryStatus) {
   return status === 'interrupted' || status === 'paused' || status === 'failed'
@@ -97,7 +103,7 @@ export function ProbeHistory({
 
   function view(entry: HistoryEntry) {
     void perform(async () => {
-      const detail = await api.read_probe_history({ id: entry.id })
+      const detail = await api.read_probe_history({ id: entry.id, kind: entry.kind })
       onView({ entry, detail })
       onOpenChange(false)
     })
@@ -118,11 +124,11 @@ export function ProbeHistory({
 
   function remove(entry: HistoryEntry) {
     const { id } = entry
-    if (deleteDisabled || pendingDeletes.has(id)) return
+    if (entry.status === 'archived' || deleteDisabled || pendingDeletes.has(id)) return
     heading.current?.focus()
     onPendingChange(id, true)
     let undone = false
-    const date = historyDate.format(entry.startedAt)
+    const date = formatHistoryDate(entry.startedAt)
     const toastId = add({
       title: '已移除测速记录',
       description: date,
@@ -181,11 +187,12 @@ export function ProbeHistory({
                         className="probe-history-timestamp font-mono tabular-nums"
                         dateTime={new Date(entry.startedAt).toISOString()}
                       >
-                        {historyDate.format(entry.startedAt)}
+                        {formatHistoryDate(entry.startedAt)}
                       </time>
                     </ItemTitle>
                     <ItemDescription className="probe-history-entry-status">
                       {historyStatusLabels[entry.status]}
+                      {entry.status === 'archived' && '，不可删除'}
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions className="probe-history-actions ml-auto">
@@ -197,14 +204,16 @@ export function ProbeHistory({
                     >
                       查看
                     </Button>
-                    <Button
-                      variant="destructive"
-                      size="xs"
-                      disabled={busy || deleteDisabled}
-                      onClick={() => remove(entry)}
-                    >
-                      删除
-                    </Button>
+                    {entry.status !== 'archived' && (
+                      <Button
+                        variant="destructive"
+                        size="xs"
+                        disabled={busy || deleteDisabled}
+                        onClick={() => remove(entry)}
+                      >
+                        删除
+                      </Button>
+                    )}
                   </ItemActions>
                 </Item>
               ))}

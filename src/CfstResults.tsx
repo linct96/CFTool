@@ -16,7 +16,7 @@ import {
 } from '@/components/ui/table'
 import { ProbeStatusBar } from '@/ProbeStatusBar'
 import type { ProbeStatusBarConfig, ProbeStatusMetric } from '@/ProbeStatusBar'
-import { filterCfstResults, projectCfstResults } from '@/result-model'
+import { cfstRowKey, filterCfstResults, projectCfstResults } from '@/result-model'
 import type { CfstSortKey, LiveProbeState, ProbeGroup, SortDir } from '@/result-model'
 import {
   BulkActionBar,
@@ -63,7 +63,6 @@ export function CfstResults({
       warning: boolean
       stop: () => void
     }
-    unmeasuredDownloads?: ReadonlySet<string>
     feedback?: RowFeedbackItem
   }
   selection?: {
@@ -89,19 +88,12 @@ export function CfstResults({
     dir: 'asc',
   })
 
-  const unmeasuredDownloads = retest?.unmeasuredDownloads
-  const model = useMemo(
-    () => projectCfstResults(groups, live, unmeasuredDownloads),
-    [groups, live, unmeasuredDownloads],
-  )
+  const model = useMemo(() => projectCfstResults(groups, live), [groups, live])
   const { isLive, rows, hasSourceRows, coloCounts, bestKey, bestLatency, bestColo, zeroLossCount } =
     model
   const cfstCount = rows.length
   const showDownload =
-    initialDownload ||
-    retest?.active?.download ||
-    Boolean(unmeasuredDownloads?.size) ||
-    rows.some((row) => row.speed != null)
+    initialDownload || retest?.active?.download || rows.some((row) => row.speed != null)
   const { sortedRows, effectiveColoFilter, effectiveSortKey, hasActiveFilter, visibleSelectable } =
     useMemo(
       () => filterCfstResults(model, search, coloFilter, zeroLossOnly, showDownload, sort),
@@ -377,16 +369,19 @@ export function CfstResults({
           </TableHeader>
           <TableBody className="cfst-results-rows">
             {sortedRows.map((scan) => {
-              const { endpoint, notes } = scan
-              const isBest = endpoint === bestKey
-              const copied = copiedKey === endpoint
+              const { endpoint, notes, archive_port } = scan
+              const key = cfstRowKey(scan)
+              const isBest = key === bestKey
+              const copied = copiedKey === key
               const selected = selection?.endpoints.has(endpoint) ?? false
-              const noteText = notes.join(' · ')
+              const noteText = (
+                archive_port === undefined ? notes : [...notes, `原分组端口 ${archive_port}`]
+              ).join(' · ')
               const activeRetest = retest?.active?.endpoint === endpoint ? retest.active : undefined
               const feedback = retest?.feedback?.key === endpoint ? retest.feedback : undefined
               return (
                 <TableRow
-                  key={endpoint}
+                  key={key}
                   data-state={selected ? 'selected' : undefined}
                   className="cfst-result-row bg-background hover:bg-muted"
                 >
@@ -415,7 +410,7 @@ export function CfstResults({
                           className="cfst-copy-endpoint group/copy -mx-1 inline-flex min-w-0 items-center gap-1 rounded-sm px-1 py-0.5 text-left font-medium text-foreground transition-colors outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/30"
                           title={`复制 ${endpoint}`}
                           aria-label={`复制 ${endpoint}`}
-                          onClick={() => copyValue(endpoint, endpoint)}
+                          onClick={() => copyValue(key, endpoint)}
                         >
                           <span className="cfst-endpoint-label truncate">{endpoint}</span>
                           {copied ? (

@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react'
 import { NetworkPromptDialog } from '@/NetworkPromptDialog'
 import type { ProbeBarTone, ProbeStatusBarConfig } from '@/ProbeStatusBar'
 import { SourceEditor } from '@/SourceEditor'
+import { formatXraySummary } from '@/XrayQuickConfigPopover'
 import { XrayResults } from '@/XrayResults'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -80,6 +81,7 @@ export function useFavoritesView({
 
   const [rowProgress, setRowProgress] = useState('')
   const [rowUpdates, setRowUpdates] = useState<RowProbeUpdates>({})
+  const [runSummary, setRunSummary] = useState<string | null>(null)
   const [progressRatio, setProgressRatio] = useState<[number, number] | null>(null)
   const [status, setStatus] = useState('')
   const [error, setError] = useState<{ message: string } | null>(null)
@@ -171,6 +173,7 @@ export function useFavoritesView({
 
   function finishOperation(id: string) {
     controller.finish(id)
+    setRunSummary(null)
     setLive(null)
     setProgressRatio(null)
   }
@@ -217,6 +220,7 @@ export function useFavoritesView({
     setProgressRatio(null)
     setError(null)
     setStatus('正在准备 Xray 测速…')
+    setRunSummary(formatXraySummary(settings))
 
     const run = openProbeProgress(session, operationId, {
       labels: favoriteStageLabels,
@@ -479,6 +483,7 @@ export function useFavoritesView({
 
   return {
     toolbarActions,
+    runSummary,
     overlay: nodesOpen || networkPromptOpen,
     bulkBarVisible,
     content: (

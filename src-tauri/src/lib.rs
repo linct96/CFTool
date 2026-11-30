@@ -512,8 +512,12 @@ async fn list_probe_history(
 }
 
 #[tauri::command]
-async fn read_probe_history(app: AppHandle, id: String) -> Result<history::Detail, String> {
-    history_task(app, move |root| history::read(&root, &id)).await
+async fn read_probe_history(
+    app: AppHandle,
+    id: String,
+    kind: Option<history::Kind>,
+) -> Result<history::Detail, String> {
+    history_task(app, move |root| history::read(&root, &id, kind)).await
 }
 
 #[tauri::command]

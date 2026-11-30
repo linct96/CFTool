@@ -82,6 +82,7 @@ export function useProbeInput(desktop: boolean, input: keyof typeof inputs) {
   }
 
   function edit(change: string | ((current: string) => string)) {
+    if (blocked) return
     const next = typeof change === 'string' ? change : change(draft.current)
     if (next === draft.current) return
     draft.current = next
@@ -92,7 +93,7 @@ export function useProbeInput(desktop: boolean, input: keyof typeof inputs) {
   }
 
   function commit() {
-    if (draft.current === requested.current) return
+    if (blocked || draft.current === requested.current) return
     requested.current = draft.current
     void persist().catch(() => {})
   }

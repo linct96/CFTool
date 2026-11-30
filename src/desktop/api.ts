@@ -47,7 +47,8 @@ export const api = {
   }) => invoke<EngineStatus>('engine_update', args),
   list_probe_history: (args?: { kind?: HistoryKind }) =>
     invoke<HistoryEntry[]>('list_probe_history', args ?? {}),
-  read_probe_history: (args: Id) => invoke<HistoryDetail>('read_probe_history', args),
+  read_probe_history: (args: Id & { kind?: HistoryKind }) =>
+    invoke<HistoryDetail>('read_probe_history', args),
   delete_probe_history: (args: Id) => invoke<void>('delete_probe_history', args),
   delete_xray_result: (args: Id & { endpoint: string; node: number }) =>
     invoke<ProbeGroup[]>('delete_xray_result', args),

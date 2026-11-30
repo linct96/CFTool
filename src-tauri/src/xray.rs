@@ -31,6 +31,7 @@ pub const DEFAULT_URL: &str = "https://www.gstatic.com/generate_204";
 pub const DEFAULT_ROUNDS: u32 = 3;
 pub const DEFAULT_TIMEOUT: u32 = 8;
 pub const DEFAULT_PARALLEL: usize = 4;
+pub const MAX_BATCH_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -280,6 +281,20 @@ impl Node {
         format!("{:x}", hash.finalize())
     }
 
+    pub fn reserve_batch_config(&self, count: usize, remaining: &mut usize) -> Result<()> {
+        // Each outbound repeats the serialized stream. Allow 1 KiB per target for the
+        // endpoint, SOCKS account, routing rule, and its share of the batch envelope.
+        *remaining = self
+            .stream
+            .to_string()
+            .len()
+            .checked_add(1024)
+            .and_then(|per_target| per_target.checked_mul(count))
+            .and_then(|bytes| remaining.checked_sub(bytes))
+            .ok_or("展开后的 Xray 配置过大，请缩短节点配置或减少测速组合")?;
+        Ok(())
+    }
+
     fn outbound(&self, endpoint: Endpoint, tag: &str) -> Value {
         let (address, port) = match endpoint {
             Endpoint::Ip(endpoint) => (endpoint.ip().to_string(), endpoint.port()),
@@ -380,6 +395,7 @@ fn probe_204(
             .args([
                 "-q",
                 "-s",
+                "--globoff",
                 "--config",
                 "-",
                 "--noproxy",
@@ -784,7 +800,12 @@ mod tests {
             client
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            for line in BufReader::new(&client).lines() {
+            let mut request = BufReader::new(&client).lines();
+            assert_eq!(
+                request.next().unwrap().unwrap(),
+                "GET /generate_204?choices={a,b}&range=[1-2] HTTP/1.1"
+            );
+            for line in request {
                 if line.unwrap().is_empty() {
                     break;
                 }
@@ -798,7 +819,7 @@ mod tests {
                 work.path(),
                 &format!("socks5h://{local}"),
                 &format!("proxy-user = \"{}:test-password\"\n", route_user(0, index)),
-                "http://probe.invalid/generate_204",
+                "http://probe.invalid/generate_204?choices={a,b}&range=[1-2]",
                 DEFAULT_TIMEOUT,
                 &control,
             )

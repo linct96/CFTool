@@ -113,7 +113,7 @@ A restrained monochromatic neutral ramp in OKLCH (pure white to warm-free ink in
 - **Working Sky** (`--dot-status-working`): Active probe pulse dot and slim 2px indeterminate progress bar.
 - **Clear Emerald** (`--status-ok` / `--status-ok-surface`): Zero packet loss and fastest candidate latency.
 - **Degraded Amber** (`--status-warn` / `--status-warn-surface`): Non-zero packet loss or degraded candidates.
-- **Temporary Retest Tint** (`--status-temp` / `--status-temp-surface`): Highlights rows updated by single-row temporary retesting so users immediately distinguish live overrides from archived results.
+- **Temporary Retest Tint** (`--status-temp` / `--status-temp-surface`): Identifies an in-progress row retest until the new reading is saved.
 - **Destructive Red** (`--destructive`): Validation errors, storage failures, and destructive delete/cancel actions.
 
 **The Semantic Restraint Rule.** Chromatic hues appear only on real operational states (running, 0% loss/fastest, degraded loss, temporary retest, or error) — never on static chrome or decoration.
@@ -135,9 +135,9 @@ A restrained monochromatic neutral ramp in OKLCH (pure white to warm-free ink in
 ## Layout
 
 - **Outer Frame (preserved):** `44px` top drag bar (traffic lights at `x: 16, y: 20`, right running indicator) + `48px` left icon rail (`优选` top, `设置` bottom) + `rounded-tl-2xl border-t border-l` workspace `<main>`.
-- **Probe Workspace (`优选`):** Single-row toolbar → conditional `2px` running progress bar → compact summary strip + full-width sticky-header table (or empty state with quick `编辑候选源` action) → `28px` footer status bar.
-- **Slide-Over Sheets:** Right-anchored Base UI `Sheet` (`max-w-[min(26rem,90vw)]` for candidate editor with `IP 列表` / `VLESS 节点` tabs; `max-w-[min(28rem,92vw)]` expanding to `max-w-[min(56rem,94vw)]` for history detail).
-- **Settings Workspace (`设置`):** Single-row toolbar with `Tabs` (`CFST 参数` / `依赖工具`) — no redundant nested sidebar — over a centered `@container`-responsive 2–3 column card grid (`max-w-3xl`).
+- **Probe Workspace (`优选`):** CFST, Xray and favorites share a wrapping toolbar, full-width sticky-header tables, and a compact footer with progress and metrics. Input and history editors stay off the main canvas.
+- **Slide-Over Sheets:** Right-anchored Base UI `Sheet` for each view's inputs or history index. The selected history record plays back in the main results workspace.
+- **Settings Workspace (`设置`):** Tabs for appearance, Xray, CFST and engines above responsive forms; no redundant nested sidebar.
 
 ## Elevation & Depth
 
@@ -169,7 +169,7 @@ Consistent Mira radius scale anchored at `--radius: 0.625rem`:
 
 - Built on `@base-ui/react/dialog`; full-height right-aligned drawer with fixed `44px` header and Esc/backdrop dismiss. Keeps candidate drafts mounted (`keepMounted`) across open/close toggles.
 
-### Comparison Table & Xray Whisker (`ProbeResults`)
+### Results Tables & Xray Whisker (`CfstResults` / `XrayResults`)
 
 - Semantic `<table>` with `border-separate border-spacing-0`, sticky `thead`, keyboard-scrollable `tabIndex={0} role="region"` wrapper, click-to-copy IP endpoint buttons, a separate measured colo/country column, inline original IP remarks, and inline min–median–max range whisker bars.
 
@@ -179,7 +179,7 @@ Consistent Mira radius scale anchored at `--radius: 0.625rem`:
 
 - **Do** manage all colors, radii, and shadows through CSS tokens in `src/styles.css`.
 - **Do** keep tabular numbers (`tabular-nums font-mono`) on every IP, latency, packet-loss, and count readout.
-- **Do** keep both `ProbePage` and `SettingsPage` (and both settings tabs) mounted so drafts and in-flight probes or engine updates survive navigation.
+- **Do** keep `ProbeWorkspace` and `SettingsPage` mounted so drafts and in-flight probes or engine updates survive navigation.
 
 ### Don't:
 
