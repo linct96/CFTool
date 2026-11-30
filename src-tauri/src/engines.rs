@@ -1,14 +1,15 @@
 use crate::{
     ProbeState,
-    process::{Control, PrivateDir, Result, Running, command},
+    process::{Control, PrivateDir, Result, Running, command, curl_command, private_dir_builder},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 use std::{
-    fs::{self, DirBuilder, File, Permissions},
+    fs::{self, File},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Condvar, Mutex},
@@ -23,14 +24,17 @@ const RECHECK_AFTER: i64 = 60;
 const SHOW_CACHED_FOR: i64 = 3 * 24 * 60 * 60;
 const CAN_UPDATE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
-#[cfg(all(test, any(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) fn test_binaries() -> PathBuf {
+#[cfg(test)]
+pub(crate) fn test_binary(name: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/bin");
-    if cfg!(target_os = "linux") {
+    let platform = if cfg!(target_os = "linux") {
         path.join("linux-x86_64")
+    } else if cfg!(windows) {
+        path.join("windows-x86_64")
     } else {
         path
-    }
+    };
+    platform.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -45,13 +49,21 @@ impl Engine {
         match self {
             Self::Cfst => (
                 "cfst",
-                "speedtest/cfst/cfst",
+                if cfg!(windows) {
+                    "speedtest/cfst/cfst.exe"
+                } else {
+                    "speedtest/cfst/cfst"
+                },
                 "XIU2/CloudflareSpeedTest",
                 "cfst_darwin_arm64.zip",
             ),
             Self::Xray => (
                 "xray",
-                "speedtest/xray",
+                if cfg!(windows) {
+                    "speedtest/xray.exe"
+                } else {
+                    "speedtest/xray"
+                },
                 "XTLS/Xray-core",
                 "Xray-macos-arm64-v8a.zip",
             ),
@@ -158,7 +170,7 @@ impl CheckedVersion {
 
     fn write(self, path: &Path) -> Result<()> {
         let dir = path.parent().ok_or("组件缓存路径无效")?;
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        private_dir_builder().recursive(true).create(dir)?;
         let stage = PrivateDir::new(dir.join(format!(".pending-{}", Uuid::new_v4())))?;
         let file = stage.path().join("version.json");
         fs::write(&file, serde_json::to_vec(&self)?)?;
@@ -262,7 +274,7 @@ fn fetch(
     control: &Control,
 ) -> Result<u64> {
     let timeout = if allow_redirects { 120 } else { 15 };
-    let mut curl = command("/usr/bin/curl");
+    let mut curl = curl_command()?;
     curl.args([
         "-q",
         "--fail",
@@ -379,10 +391,7 @@ impl Component {
         }
         control.check()?;
         let (_, _, repo, asset) = self.engine.info();
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.root)?;
+        private_dir_builder().recursive(true).create(&self.root)?;
         let stage = PrivateDir::new(self.root.join(format!(".pending-{}", Uuid::new_v4())))?;
         let archive = stage.path().join("release.zip");
         let bytes = fetch(
@@ -447,6 +456,7 @@ impl Component {
         if header[..8] != [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1] || header[12..] != [2, 0, 0, 0] {
             return Err("发布包未包含 macOS ARM64 可执行文件".into());
         }
+        #[cfg(unix)]
         file.set_permissions(Permissions::from_mode(0o700))?;
         file.sync_all()?;
         drop(file);

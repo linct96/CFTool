@@ -84,7 +84,7 @@ export function EngineUpdates({
   }
 
   if (!active) return null
-  const canUpdate = import.meta.env.TAURI_ENV_PLATFORM !== 'linux'
+  const canUpdate = import.meta.env.TAURI_ENV_PLATFORM === 'darwin'
   const disabled = !desktop || running || Boolean(busy)
 
   return (

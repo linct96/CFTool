@@ -30,7 +30,8 @@ function App() {
   const running = activeOperation !== null && !activeOperation.row
   const [updating, setUpdating] = useState(false)
   const desktop = isTauri()
-  const nativeTitlebar = import.meta.env.TAURI_ENV_PLATFORM === 'linux'
+  const platform = import.meta.env.TAURI_ENV_PLATFORM
+  const nativeTitlebar = platform === 'linux' || platform === 'windows'
   const cfstSettings = useCfstSettingsForm(desktop)
   const xraySettings = useXraySettingsForm(desktop)
   const nodeStorage = useProbeInput(desktop, 'nodes')

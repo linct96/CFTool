@@ -6,16 +6,18 @@ use crate::{
     xray::{self, Endpoint},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(any(unix, test))]
+use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Display,
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    process::Stdio,
     str::FromStr,
     sync::Mutex,
-    time::Duration,
 };
 use url::Url;
 use uuid::Uuid;
@@ -297,17 +299,23 @@ fn number<T: FromStr + PartialOrd + Display>(
     Ok(value)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 use linux::{route_warning, unresolved_route_warning};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{route_warning, unresolved_route_warning};
 
+#[cfg(unix)]
 fn tunnel_interface(interface: &str) -> bool {
     ["utun", "tun", "tap", "ppp", "ipsec"]
         .iter()
         .any(|prefix| interface.starts_with(prefix))
 }
 
+#[cfg(unix)]
 fn network_output(program: &str, args: &[&str], control: &Control) -> Result<Option<String>> {
     let output = Running::start(command(program).args(args).stdout(Stdio::piped()), control)
         .ok()
@@ -322,7 +330,7 @@ fn network_output(program: &str, args: &[&str], control: &Control) -> Result<Opt
     Ok(output)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn system_proxy_enabled(output: &str) -> bool {
     output
         .lines()
@@ -366,10 +374,12 @@ fn proxy_warning(control: &Control) -> Result<Option<String>> {
     };
     #[cfg(target_os = "linux")]
     let warning = None;
+    #[cfg(windows)]
+    let warning = windows::system_proxy_warning();
     Ok(warning)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn subscription_tunnel(routes: &str) -> Option<&str> {
     routes.lines().find_map(|line| {
         let mut columns = line.split_ascii_whitespace();
@@ -1888,6 +1898,7 @@ mod tests {
         assert!(history::list(&root, None).unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn detects_enabled_proxies_and_non_scoped_tunnel_routes() {
         assert!(system_proxy_enabled("  HTTPEnable : 0\n SOCKSEnable : 1"));
@@ -1905,6 +1916,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn runs_one_cfst_batch_per_port_and_resumes_without_repeating_saved_batches() {
         use std::{
@@ -2086,6 +2098,7 @@ done < "$input"
         assert_eq!(starts.load(Ordering::Relaxed), 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn retests_cfst_latency_and_download_independently() {
         use std::os::unix::fs::PermissionsExt;
@@ -2285,7 +2298,32 @@ fi
         assert!(!json.contains(credential));
     }
 
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(windows)]
+    #[test]
+    fn bundled_cfst_writes_replayable_loopback_rows() {
+        let temporary =
+            PrivateDir::new(std::env::temp_dir().join(format!("cftool-{}", Uuid::new_v4())))
+                .unwrap();
+        let loopback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = loopback.local_addr().unwrap();
+        let output = temporary.path().join("result.csv");
+        let options = Options::parse(&HashMap::from([("t".into(), "1".into())])).unwrap();
+        scan(
+            &crate::engines::test_binary("cfst"),
+            temporary.path(),
+            &output,
+            &options,
+            address.port(),
+            std::iter::once(address.ip()),
+            &Control::default(),
+        )
+        .unwrap();
+        let rows = parse_cfst(&fs::read_to_string(output).unwrap(), address.port(), false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].endpoint, address);
+        assert_eq!(rows[0].received, 1);
+    }
+
     #[test]
     fn runs_resumes_reruns_and_retests_unified_xray() {
         use std::net::TcpListener;
@@ -2297,7 +2335,7 @@ fi
         let a = first.local_addr().unwrap();
         let b = second.local_addr().unwrap();
         drop((first, second));
-        let xray = crate::engines::test_binaries().join("xray");
+        let xray = crate::engines::test_binary("xray");
         let credential = "98765432-0000-4000-8000-000000000001";
         let node =
             format!("vless://{credential}@example.invalid:8443?type=ws&security=tls#ORA-CDN");

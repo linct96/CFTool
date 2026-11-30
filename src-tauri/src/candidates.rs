@@ -1,5 +1,5 @@
 use crate::{
-    process::{Control, Result, Running, command},
+    process::{Control, Result, Running, curl_command},
     xray,
 };
 use ipnet::IpNet;
@@ -557,7 +557,7 @@ fn merge_xray_subscription(hosts: &mut XrayTargetMap, body: &str) -> Result<()> 
 pub fn fetch(url: &Url, control: &Control) -> Result<String> {
     let max_body = MAX_BODY.to_string();
     let child = Running::start(
-        command("/usr/bin/curl")
+        curl_command()?
             .args([
                 "-q",
                 "--silent",

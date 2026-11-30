@@ -1,10 +1,13 @@
-use crate::{probe::Row, process::PrivateDir, xray::Endpoint};
+use crate::{
+    probe::Row,
+    process::{PrivateDir, private_file_options},
+    xray::Endpoint,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 use uuid::Uuid;
@@ -75,15 +78,15 @@ pub fn save(dir: &Path, items: &[FavoriteEntry]) -> Result<(), String> {
     let temporary = PrivateDir::new(dir.join(format!(".write-{}", Uuid::new_v4())))
         .map_err(|err| err.to_string())?;
     let path = temporary.path().join(FILENAME);
-    let mut file = OpenOptions::new()
+    let mut file = private_file_options()
         .create_new(true)
         .write(true)
-        .mode(0o600)
         .open(&path)
         .map_err(|err| err.to_string())?;
     file.write_all(payload.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|err| err.to_string())?;
+    drop(file);
     fs::rename(path, dir.join(FILENAME)).map_err(|err| err.to_string())
 }
 
@@ -190,6 +193,7 @@ pub fn replace_xray_for_endpoints(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn sample_row(endpoint: Endpoint, latency: f64) -> Row<Endpoint> {
@@ -243,6 +247,7 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].endpoint, ep1);
         assert_eq!(items[1].endpoint, ep2);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

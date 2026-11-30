@@ -1,10 +1,6 @@
-use crate::StoredInput;
+use crate::{StoredInput, process::private_file_options};
 use serde_json::{Map, Value};
-use std::{
-    fs::{self, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
+use std::{fs, path::Path};
 use tauri::{AppHandle, Manager};
 
 type Config = Map<String, Value>;
@@ -34,11 +30,10 @@ fn section<'a>(config: &'a Config, key: &str) -> Result<Option<&'a Config>, Stri
 fn write_section(dir: &Path, key: &str, settings: Config) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|err| err.to_string())?;
     // Lock a stable path; CONFIG.write replaces the config file itself.
-    let lock = OpenOptions::new()
+    let lock = private_file_options()
         .create(true)
         .truncate(false)
         .write(true)
-        .mode(0o600)
         .open(dir.join(".config.lock"))
         .map_err(|err| err.to_string())?;
     lock.lock().map_err(|err| err.to_string())?;
@@ -97,7 +92,9 @@ pub async fn save_xray_settings(app: AppHandle, settings: String) -> Result<(), 
 mod tests {
     use super::*;
     use crate::process::PrivateDir;
-    use std::{os::unix::fs::PermissionsExt, sync::Barrier};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Barrier;
 
     #[test]
     fn persists_cfst_and_xray_settings_without_overwriting_other_sections() {
@@ -135,6 +132,7 @@ mod tests {
         assert_eq!(section(&config, "cfst").unwrap(), Some(&second));
         assert_eq!(section(&config, "xray").unwrap(), Some(&xray));
         assert_eq!(config["future"]["key"], true);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

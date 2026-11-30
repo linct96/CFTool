@@ -11,9 +11,8 @@ use engines::{Component, Engine, UpdateCache, engine_update};
 use process::Control;
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, RwLock,
@@ -106,13 +105,13 @@ impl StoredInput {
         let temporary =
             process::PrivateDir::new(dir.join(format!(".write-{}", uuid::Uuid::new_v4())))?;
         let path = temporary.path().join(self.filename);
-        let mut file = OpenOptions::new()
+        let mut file = process::private_file_options()
             .create_new(true)
             .write(true)
-            .mode(0o600)
             .open(&path)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(path, dir.join(self.filename))
     }
 }
@@ -798,6 +797,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -835,6 +835,7 @@ mod tests {
         IP_LIST.write(&dir, "").unwrap();
         assert_eq!(IP_LIST.read(&dir).unwrap().as_deref(), Some(""));
         let path = dir.join("ip-list.txt");
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -873,6 +874,7 @@ mod tests {
         assert_eq!(VLESS_NODES.read(dir).unwrap().as_deref(), Some(second));
         VLESS_NODES.write(dir, "").unwrap();
         assert_eq!(VLESS_NODES.read(dir).unwrap().as_deref(), Some(""));
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

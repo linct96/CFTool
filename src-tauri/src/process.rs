@@ -1,12 +1,14 @@
 use std::{
-    fs::{self, DirBuilder},
+    fs::{self, DirBuilder, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -99,12 +101,71 @@ impl Control {
 
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
+    #[cfg(unix)]
+    command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command
+}
+
+#[cfg(unix)]
+pub const NULL_DEVICE: &str = "/dev/null";
+#[cfg(windows)]
+pub const NULL_DEVICE: &str = "NUL";
+
+#[cfg(unix)]
+pub fn curl_command() -> io::Result<Command> {
+    Ok(command("/usr/bin/curl"))
+}
+
+#[cfg(windows)]
+pub fn curl_command() -> io::Result<Command> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    // Use the Windows-supplied curl, independent of the working directory and PATH.
+    let mut buffer = [0; 260];
+    // SAFETY: The system writes at most the supplied number of UTF-16 code units.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buffer.len() {
+        return Err(io::Error::other("Windows 系统目录路径过长"));
+    }
+    let path = PathBuf::from(OsString::from_wide(&buffer[..len])).join("curl.exe");
+    Ok(command(path))
+}
+
+pub fn private_file_options() -> OpenOptions {
+    let options = OpenOptions::new();
+    #[cfg(unix)]
+    let options = {
+        let mut options = options;
+        options.mode(0o600);
+        options
+    };
+    options
+}
+
+pub fn private_dir_builder() -> DirBuilder {
+    let builder = DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    builder
 }
 
 pub struct Running(Child);
@@ -222,7 +283,7 @@ pub struct PrivateDir(pub PathBuf);
 
 impl PrivateDir {
     pub fn new(path: PathBuf) -> io::Result<Self> {
-        DirBuilder::new().mode(0o700).create(&path)?;
+        private_dir_builder().create(&path)?;
         Ok(Self(path))
     }
 
@@ -259,6 +320,7 @@ mod tests {
         assert!(!control.cancelled());
     }
 
+    #[cfg(unix)]
     #[test]
     fn approval_and_cancellation_wake_the_run() {
         let control = Control::default();

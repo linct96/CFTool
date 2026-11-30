@@ -1,15 +1,14 @@
 use crate::{
     probe::{CandidateGroup, CandidateItem, Group, Row, sort_cfst},
-    process::{Control, PrivateDir, Result},
+    process::{Control, PrivateDir, Result, private_dir_builder, private_file_options},
     xray::{self, Endpoint},
 };
 use chrono::{NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufReader, BufWriter, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -383,14 +382,13 @@ pub fn new_id() -> String {
 }
 
 fn lock_file(root: &Path, name: &str) -> Result<File> {
-    DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+    private_dir_builder().recursive(true).create(root)?;
     check_root(root)?;
-    Ok(OpenOptions::new()
+    Ok(private_file_options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .mode(0o600)
         .open(root.join(name))?)
 }
 
@@ -456,15 +454,15 @@ pub fn save(
     let temporary = PrivateDir::new(root.join(format!(".write-{}", Uuid::new_v4())))?;
     let path = temporary.path().join("record.json");
     let mut file = BufWriter::new(
-        OpenOptions::new()
+        private_file_options()
             .create_new(true)
-            .mode(0o600)
             .write(true)
             .open(&path)?,
     );
     serde_json::to_writer(&mut file, record)?;
     file.flush()?;
     file.get_ref().sync_all()?;
+    drop(file);
     if let Some((control, finish)) = guarded {
         control.commit(finish, || fs::rename(&path, &destination))?;
     } else {

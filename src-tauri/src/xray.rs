@@ -1,6 +1,6 @@
 use crate::{
     probe::{Row, finite},
-    process::{Control, Result, Running, command},
+    process::{Control, NULL_DEVICE, Result, Running, command, curl_command, private_file_options},
 };
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -9,11 +9,8 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::HashMap,
-    fmt,
-    fs::OpenOptions,
-    io,
+    fmt, io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     process::Stdio,
     str::FromStr,
@@ -390,7 +387,7 @@ fn probe_204(
 ) -> Result<Option<f64>> {
     let max_time = timeout.to_string();
     let output = Running::start(
-        command("/usr/bin/curl")
+        curl_command()?
             .current_dir(work)
             .args([
                 "-q",
@@ -406,7 +403,7 @@ fn probe_204(
                 "--max-time",
                 &max_time,
                 "-o",
-                "/dev/null",
+                NULL_DEVICE,
                 "-w",
                 "%{http_code} %{time_total}",
                 url,
@@ -509,10 +506,9 @@ fn start_batch<E: Clone + Into<Endpoint>>(
         .map(TcpListener::local_addr)
         .collect::<io::Result<Vec<_>>>()?;
     let config_path = work.join("xray.json");
-    let config = OpenOptions::new()
+    let config = private_file_options()
         .create_new(true)
         .write(true)
-        .mode(0o600)
         .open(&config_path)?;
     serde_json::to_writer(config, &batch_config(nodes, lanes, &locals, password))?;
     // shortcut: Xray binds its own sockets; retry with fresh ports if local bind races become common.
@@ -642,9 +638,8 @@ pub fn sort_results(rows: &mut [Row<impl fmt::Display>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     use {
-        crate::{engines::test_binaries, process::PrivateDir},
+        crate::{engines::test_binary, process::PrivateDir},
         std::{fs, io::Write},
     };
 
@@ -747,7 +742,6 @@ mod tests {
         assert_eq!(assigned.len(), 17);
     }
 
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn bundled_xray_switches_outbounds_on_one_port() {
         let work = PrivateDir::new(std::env::temp_dir().join(Uuid::new_v4().to_string())).unwrap();
@@ -768,7 +762,7 @@ mod tests {
         config["outbounds"][2] = json!({"tag": route_user(0, 1), "protocol": "blackhole"});
         let config_path = work.path().join("test.json");
         fs::write(&config_path, config.to_string()).unwrap();
-        let binary = test_binaries().join("xray");
+        let binary = test_binary("xray");
         let control = Control::default();
         drop(port);
         let mut engine = Running::start(
@@ -901,11 +895,10 @@ mod tests {
         assert_eq!(measurement("204 0.100"), Some(100.0));
         assert_eq!(measurement("302 0.100"), None);
 
-        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
         {
             let work =
                 PrivateDir::new(std::env::temp_dir().join(Uuid::new_v4().to_string())).unwrap();
-            let binary = test_binaries().join("xray");
+            let binary = test_binary("xray");
             let config_path = work.path().join("test.json");
             fs::write(&config_path, config.to_string()).unwrap();
             assert!(
