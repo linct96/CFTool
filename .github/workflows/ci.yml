@@ -56,7 +56,7 @@ jobs:
           cargo test --locked --lib shutdown_cancels_update_reaps_child_and_removes_staging
       - name: Build macOS application
         if: github.ref_type == 'tag'
-        run: pnpm tauri build --target aarch64-apple-darwin --bundles app -- --locked
+        run: pnpm tauri build --target aarch64-apple-darwin --bundles app -- -- --locked
       - name: Verify and archive macOS application
         if: github.ref_type == 'tag'
         env:
@@ -112,7 +112,7 @@ jobs:
           cargo test --locked --lib bundled_xray_switches_outbounds
           cargo test --locked --lib runs_resumes_reruns_and_retests_unified_xray
       - name: Build Debian package
-        run: pnpm tauri build --bundles deb -- --locked
+        run: pnpm tauri build --bundles deb -- -- --locked
       - name: Verify Debian package
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -137,4 +137,59 @@ jobs:
         with:
           name: cftool-debian-amd64
           path: src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Validate release tag
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          test "$RELEASE_TAG" = "v$version"
+      - run: pnpm install --frozen-lockfile
+      - name: Check Windows Rust code
+        working-directory: src-tauri
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --lib bundled_
+          cargo test --locked --lib persists_cfst_and_xray_settings
+          cargo test --locked --lib runs_resumes_reruns_and_retests_unified_xray
+      - name: Build Windows installer
+        if: github.ref_type == 'tag'
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis -- -- --locked
+      - name: Verify Windows installer
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          export PATH="/usr/bin:$PATH"
+          bundle=src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis
+          installer="$bundle/cftool_${RELEASE_TAG#v}_x64-setup.exe"
+          contents=$(mktemp -d)
+          MSYS2_ARG_CONV_EXCL=-o 7z x "$installer" "-o$(cygpath -w "$contents")" -y
+          cmp "$(find "$contents" -type f -iname cfst.exe)" src-tauri/resources/bin/windows-x86_64/cfst.exe
+          cmp "$(find "$contents" -type f -iname xray.exe)" src-tauri/resources/bin/windows-x86_64/xray.exe
+          for license in NOTICE CFST Xray; do
+            test -s "$(find "$contents" -type f -name "$license.txt")"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref_type == 'tag'
+        with:
+          name: cftool-windows-x64
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
