@@ -2,16 +2,21 @@ use crate::{
     probe::{Row, finite},
     process::{Control, Result, Running, command},
 };
+use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Ordering as CmpOrdering,
     collections::HashMap,
+    fmt,
     fs::OpenOptions,
     io,
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::OpenOptionsExt,
     path::Path,
     process::Stdio,
+    str::FromStr,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -19,16 +24,175 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
-pub const ROUNDS: u32 = 3;
-pub const TOP: usize = 10;
-const MAX_PARALLEL: usize = 4;
-const TARGETS_PER_LANE: usize = 3;
-const URL: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_URL: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_ROUNDS: u32 = 3;
+pub const DEFAULT_TIMEOUT: u32 = 8;
+pub const DEFAULT_PARALLEL: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub url: String,
+    pub rounds: u32,
+    pub timeout: u32,
+    pub parallel: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_URL.into(),
+            rounds: DEFAULT_ROUNDS,
+            timeout: DEFAULT_TIMEOUT,
+            parallel: DEFAULT_PARALLEL,
+        }
+    }
+}
+
+fn parse_number<T: FromStr + PartialOrd + fmt::Display>(
+    label: &str,
+    raw: Option<&str>,
+    default: T,
+    min: T,
+    max: T,
+) -> Result<T> {
+    let value = match raw {
+        Some(s) => s.parse().map_err(|_| format!("Xray 参数 {label} 无效"))?,
+        None => default,
+    };
+    if !(min <= value && value <= max) {
+        return Err(format!("Xray 参数 {label} 必须在 {min}–{max} 之间").into());
+    }
+    Ok(value)
+}
+
+impl Options {
+    pub fn parse(settings: &HashMap<String, String>) -> Result<Self> {
+        let get = |key: &str| {
+            settings
+                .get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        };
+        let raw_url = get("url").unwrap_or(DEFAULT_URL);
+        let invalid = "Xray 测速地址必须为有效的 HTTP / HTTPS URL";
+        let url = Url::parse(raw_url).map_err(|_| invalid)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || raw_url.chars().any(char::is_whitespace)
+        {
+            return Err(invalid.into());
+        }
+        let rounds = parse_number("rounds", get("rounds"), DEFAULT_ROUNDS, 1, 10)?;
+        let timeout = parse_number("timeout", get("timeout"), DEFAULT_TIMEOUT, 1, 60)?;
+        let parallel = parse_number("parallel", get("parallel"), DEFAULT_PARALLEL, 1, 16)?;
+        Ok(Self {
+            url: url.into(),
+            rounds,
+            timeout,
+            parallel,
+        })
+    }
+
+    pub fn snapshot(&self) -> HashMap<String, String> {
+        HashMap::from([
+            ("url".into(), self.url.clone()),
+            ("rounds".into(), self.rounds.to_string()),
+            ("timeout".into(), self.timeout.to_string()),
+            ("parallel".into(), self.parallel.to_string()),
+        ])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Endpoint {
+    Ip(SocketAddr),
+    Domain { host: String, port: u16 },
+}
+
+impl Endpoint {
+    pub fn is_ip(&self) -> bool {
+        matches!(self, Self::Ip(_))
+    }
+
+    pub fn ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::Ip(addr) => Some(addr.ip()),
+            Self::Domain { .. } => None,
+        }
+    }
+}
+
+pub fn domain_name(raw: &str) -> Option<String> {
+    if raw.contains('%') {
+        return None;
+    }
+    let Host::Domain(host) = Host::parse(raw).ok()? else {
+        return None;
+    };
+    let name = host.strip_suffix('.').unwrap_or(&host);
+    (name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }))
+    .then_some(host)
+}
+
+impl From<SocketAddr> for Endpoint {
+    fn from(endpoint: SocketAddr) -> Self {
+        Self::Ip(endpoint)
+    }
+}
+
+impl TryFrom<String> for Endpoint {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        if let Ok(endpoint) = value.parse::<SocketAddr>()
+            && endpoint.port() != 0
+        {
+            return Ok(Self::Ip(endpoint));
+        }
+        value
+            .rsplit_once(':')
+            .and_then(|(host, port)| {
+                let port = port.parse().ok().filter(|port| *port != 0)?;
+                Some(Self::Domain {
+                    host: domain_name(host)?,
+                    port,
+                })
+            })
+            .ok_or("Xray 入口无效")
+    }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(endpoint) => write!(f, "{endpoint}"),
+            Self::Domain { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+impl From<Endpoint> for String {
+    fn from(endpoint: Endpoint) -> Self {
+        endpoint.to_string()
+    }
+}
 
 pub struct Node {
+    pub name: Option<String>,
     pub port: u16,
     id: Uuid,
     stream: Value,
@@ -95,7 +259,17 @@ impl Node {
             "network": "ws", "security": "tls", "tlsSettings": tls,
             "wsSettings": {"host": nonempty("host").unwrap_or(sni), "path": nonempty("path").unwrap_or("/")},
         });
-        Some(Self { port, id, stream })
+        let name = url
+            .fragment()
+            .and_then(|fragment| percent_decode_str(fragment).decode_utf8().ok())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control));
+        Some(Self {
+            name,
+            port,
+            id,
+            stream,
+        })
     }
 
     pub fn fingerprint(&self) -> String {
@@ -106,36 +280,37 @@ impl Node {
         format!("{:x}", hash.finalize())
     }
 
-    fn outbound(&self, endpoint: SocketAddr, tag: &str) -> Value {
+    fn outbound(&self, endpoint: Endpoint, tag: &str) -> Value {
+        let (address, port) = match endpoint {
+            Endpoint::Ip(endpoint) => (endpoint.ip().to_string(), endpoint.port()),
+            Endpoint::Domain { host, port } => (host, port),
+        };
         json!({
             "tag": tag, "protocol": "vless", "settings": {"vnext": [{
-                "address": endpoint.ip(), "port": endpoint.port(),
+                "address": address, "port": port,
                 "users": [{"id": self.id.to_string(), "encryption": "none"}],
             }]}, "streamSettings": self.stream,
         })
     }
 }
 
-struct Target {
+struct Target<E> {
     node: usize,
-    endpoint: SocketAddr,
+    endpoint: E,
 }
 
-fn group_targets(nodes: &[(&Node, &[SocketAddr])]) -> Vec<Vec<Target>> {
-    let count: usize = nodes
-        .iter()
-        .map(|(_, endpoints)| endpoints.len().min(TOP))
-        .sum();
+fn group_targets<E: Clone>(nodes: &[(&Node, &[E])], max_parallel: usize) -> Vec<Vec<Target<E>>> {
+    let count: usize = nodes.iter().map(|(_, endpoints)| endpoints.len()).sum();
     if count == 0 {
         return Vec::new();
     }
-    let parallel = (count / TARGETS_PER_LANE).clamp(1, MAX_PARALLEL);
+    let parallel = count.min(max_parallel.max(1));
     let mut lanes: Vec<_> = (0..parallel).map(|_| Vec::new()).collect();
     let targets = nodes.iter().enumerate().flat_map(|(node, (_, endpoints))| {
         endpoints
             .iter()
-            .take(TOP)
-            .map(move |&endpoint| Target { node, endpoint })
+            .cloned()
+            .map(move |endpoint| Target { node, endpoint })
     });
     for (index, target) in targets.enumerate() {
         lanes[index % parallel].push(target);
@@ -147,9 +322,9 @@ fn route_user(lane: usize, index: usize) -> String {
     format!("target-{lane}-{index}")
 }
 
-fn batch_config(
-    nodes: &[(&Node, &[SocketAddr])],
-    lanes: &[Vec<Target>],
+fn batch_config<E: Clone + Into<Endpoint>>(
+    nodes: &[(&Node, &[E])],
+    lanes: &[Vec<Target<E>>],
     locals: &[SocketAddr],
     password: &str,
 ) -> Value {
@@ -164,7 +339,11 @@ fn batch_config(
             // SOCKS authentication selects an outbound without changing the HTTPS destination.
             accounts.push(json!({"user": user, "pass": password}));
             rules.push(json!({"inboundTag": [inbound], "user": [user], "outboundTag": user}));
-            outbounds.push(nodes[target.node].0.outbound(target.endpoint, &user));
+            outbounds.push(
+                nodes[target.node]
+                    .0
+                    .outbound(target.endpoint.clone().into(), &user),
+            );
         }
         inbounds.push(json!({
             "tag": inbound, "listen": local.ip(), "port": local.port(), "protocol": "socks",
@@ -191,8 +370,10 @@ fn probe_204(
     proxy: &str,
     auth: &str,
     url: &str,
+    timeout: u32,
     control: &Control,
 ) -> Result<Option<f64>> {
+    let max_time = timeout.to_string();
     let output = Running::start(
         command("/usr/bin/curl")
             .current_dir(work)
@@ -207,7 +388,7 @@ fn probe_204(
                 proxy,
                 "--socks5-basic",
                 "--max-time",
-                "8",
+                &max_time,
                 "-o",
                 "/dev/null",
                 "-w",
@@ -218,7 +399,12 @@ fn probe_204(
             .stdout(Stdio::piped()),
         control,
     )?
-    .exchange(auth.as_bytes(), 128, control, Duration::from_secs(9));
+    .exchange(
+        auth.as_bytes(),
+        128,
+        control,
+        Duration::from_secs(u64::from(timeout) + 1),
+    );
     match output {
         Ok((status, stdout)) if status.success() => Ok(measurement(std::str::from_utf8(&stdout)?)),
         Ok(_) => Ok(None),
@@ -232,15 +418,16 @@ fn probe_204(
     }
 }
 
-fn test_lane(
-    targets: &[Target],
+fn test_lane<E: Clone>(
+    targets: &[Target<E>],
+    rounds: u32,
     control: &Control,
     failed: &AtomicBool,
     mut probe: impl FnMut(usize) -> Result<Option<f64>>,
-    mut on_update: impl FnMut(&Target, Row) -> Result<()>,
-) -> Result<Vec<Row>> {
+    mut on_update: impl FnMut(&Target<E>, Row<E>) -> Result<()>,
+) -> Result<Vec<Row<E>>> {
     let mut samples = vec![Vec::new(); targets.len()];
-    for round in 0..ROUNDS {
+    for round in 0..rounds {
         if round > 0 && targets.len() == 1 {
             control.sleep(Duration::from_secs(1))?;
         }
@@ -252,18 +439,18 @@ fn test_lane(
             samples.extend(probe(index)?);
             on_update(
                 &targets[index],
-                summarize_samples(targets[index].endpoint, round + 1, samples),
+                summarize_samples(targets[index].endpoint.clone(), round + 1, samples),
             )?;
         }
     }
     Ok(targets
         .iter()
         .zip(samples)
-        .map(|(target, samples)| summarize(target.endpoint, samples))
+        .map(|(target, samples)| summarize_samples(target.endpoint.clone(), rounds, &samples))
         .collect())
 }
 
-fn summarize_samples(endpoint: SocketAddr, sent: u32, samples: &[f64]) -> Row {
+fn summarize_samples<E>(endpoint: E, sent: u32, samples: &[f64]) -> Row<E> {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
     let received = sorted.len() as u32;
@@ -289,15 +476,11 @@ fn summarize_samples(endpoint: SocketAddr, sent: u32, samples: &[f64]) -> Row {
     }
 }
 
-fn summarize(endpoint: SocketAddr, samples: Vec<f64>) -> Row {
-    summarize_samples(endpoint, ROUNDS, &samples)
-}
-
-fn start_batch(
+fn start_batch<E: Clone + Into<Endpoint>>(
     xray: &Path,
     work: &Path,
-    nodes: &[(&Node, &[SocketAddr])],
-    lanes: &[Vec<Target>],
+    nodes: &[(&Node, &[E])],
+    lanes: &[Vec<Target<E>>],
     password: &str,
     control: &Control,
 ) -> Result<(Running, Vec<SocketAddr>)> {
@@ -332,7 +515,7 @@ fn start_batch(
             if engine.exited()? || started.elapsed() >= Duration::from_secs(5) {
                 return Err("Xray 启动失败，请检查端口、版本和节点参数".into());
             }
-            control.sleep(Duration::from_millis(40))?;
+            control.sleep(Duration::from_millis(10))?;
         }
     }
     if engine.exited()? {
@@ -341,23 +524,24 @@ fn start_batch(
     Ok((engine, locals))
 }
 
-pub fn retest(
+pub fn retest<E: Clone + Into<Endpoint> + fmt::Display + Send + Sync>(
     xray: &Path,
     work: &Path,
-    nodes: &[(&Node, &[SocketAddr])],
+    nodes: &[(&Node, &[E])],
+    options: &Options,
     control: &Control,
     progress: impl Fn(String) + Sync,
-    on_update: impl Fn(usize, Row) -> Result<()> + Sync,
-) -> Result<Vec<Vec<Row>>> {
+    on_update: impl Fn(usize, Row<E>) -> Result<()> + Sync,
+) -> Result<Vec<Vec<Row<E>>>> {
     let mut results = vec![Vec::new(); nodes.len()];
-    let lanes = group_targets(nodes);
+    let lanes = group_targets(nodes, options.parallel);
     if lanes.is_empty() {
         return Ok(results);
     }
     let password = Uuid::new_v4().simple().to_string();
-    let total = lanes.iter().map(Vec::len).sum::<usize>() * ROUNDS as usize;
+    let total = lanes.iter().map(Vec::len).sum::<usize>() * options.rounds as usize;
     let parallel = lanes.len();
-    let report = |done| progress(format!("Xray 复测中…（{parallel} 路，{done}/{total} 次）"));
+    let report = |done| progress(format!("Xray 测速中…（{parallel} 路，{done}/{total} 次）"));
     report(0);
     let (engine, locals) = start_batch(xray, work, nodes, &lanes, &password, control)?;
     let state = Mutex::new((engine, 0));
@@ -374,6 +558,7 @@ pub fn retest(
                     let proxy = format!("socks5h://{local}");
                     let rows = test_lane(
                         targets,
+                        options.rounds,
                         control,
                         failed,
                         |index| {
@@ -381,7 +566,14 @@ pub fn retest(
                                 "proxy-user = \"{}:{password}\"\n",
                                 route_user(lane, index)
                             );
-                            let sample = probe_204(work, &proxy, &auth, URL, control)?;
+                            let sample = probe_204(
+                                work,
+                                &proxy,
+                                &auth,
+                                &options.url,
+                                options.timeout,
+                                control,
+                            )?;
                             let (engine, done) = &mut *state.lock().unwrap();
                             if engine.exited()? {
                                 return Err("测试中 Xray 意外退出".into());
@@ -413,11 +605,20 @@ pub fn retest(
     Ok(results)
 }
 
-pub fn sort_results(rows: &mut [Row]) {
+fn cmp_opt_latency(a: Option<f64>, b: Option<f64>) -> CmpOrdering {
+    match (a, b) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(_), None) => CmpOrdering::Less,
+        (None, Some(_)) => CmpOrdering::Greater,
+        (None, None) => CmpOrdering::Equal,
+    }
+}
+
+pub fn sort_results(rows: &mut [Row<impl fmt::Display>]) {
     rows.sort_by(|a, b| {
         b.received
             .cmp(&a.received)
-            .then_with(|| a.latency.partial_cmp(&b.latency).unwrap())
+            .then_with(|| cmp_opt_latency(a.latency, b.latency))
             .then_with(|| a.endpoint.to_string().cmp(&b.endpoint.to_string()))
     });
 }
@@ -432,7 +633,44 @@ mod tests {
     };
 
     #[test]
-    fn balances_unique_targets_and_rotates_three_times_per_lane() {
+    fn parses_and_validates_xray_options() {
+        let defaults = Options::parse(&HashMap::new()).unwrap();
+        assert_eq!(defaults, Options::default());
+
+        let custom = Options::parse(&HashMap::from([
+            (
+                "url".into(),
+                "https://cp.cloudflare.com/generate_204".into(),
+            ),
+            ("rounds".into(), "5".into()),
+            ("timeout".into(), "12".into()),
+            ("parallel".into(), "8".into()),
+        ]))
+        .unwrap();
+        assert_eq!(custom.rounds, 5);
+        assert_eq!(custom.timeout, 12);
+        assert_eq!(custom.parallel, 8);
+        assert_eq!(Options::parse(&custom.snapshot()).unwrap(), custom);
+
+        for invalid in [
+            ("url", "ftp://example.com"),
+            ("url", "https://user:pass@example.com/204"),
+            ("rounds", "0"),
+            ("rounds", "11"),
+            ("timeout", "0"),
+            ("timeout", "61"),
+            ("parallel", "0"),
+            ("parallel", "17"),
+        ] {
+            assert!(
+                Options::parse(&HashMap::from([(invalid.0.into(), invalid.1.into())])).is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn balances_unique_targets_and_rotates_rounds_per_lane() {
         let node = Node::parse(
             "vless://00000000-0000-4000-8000-000000000001@edge.example?type=ws&security=tls",
         )
@@ -440,15 +678,22 @@ mod tests {
         let rows: Vec<_> = (1..=14)
             .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
             .collect();
-        for (count, parallel) in [(0, 0), (1, 1), (5, 1), (6, 2), (9, 3), (12, 4), (20, 4)] {
+        for (count, max_parallel, expected) in [
+            (0, 4, 0),
+            (1, 4, 1),
+            (3, 4, 3),
+            (4, 4, 4),
+            (12, 4, 4),
+            (20, 6, 6),
+        ] {
             let nodes = [
                 (&node, &rows[..count.min(10)]),
                 (&node, &rows[..count.saturating_sub(10)]),
             ];
-            assert_eq!(group_targets(&nodes).len(), parallel);
+            assert_eq!(group_targets(&nodes, max_parallel).len(), expected);
         }
-        let lanes = group_targets(&[(&node, &rows), (&node, &rows[..3])]);
-        assert_eq!(lanes.iter().map(Vec::len).collect::<Vec<_>>(), [4, 3, 3, 3]);
+        let lanes = group_targets(&[(&node, &rows), (&node, &rows[..3])], 4);
+        assert_eq!(lanes.iter().map(Vec::len).collect::<Vec<_>>(), [5, 4, 4, 4]);
         let mut assigned = std::collections::BTreeSet::new();
         for targets in lanes {
             for target in &targets {
@@ -458,6 +703,7 @@ mod tests {
             let mut updates = Vec::new();
             let result = test_lane(
                 &targets,
+                3,
                 &Control::default(),
                 &AtomicBool::new(false),
                 |index| {
@@ -482,7 +728,7 @@ mod tests {
                 && [row.latency_min, row.latency, row.latency_max]
                     == [Some(20.0), Some(60.0), Some(100.0)]));
         }
-        assert_eq!(assigned.len(), 13);
+        assert_eq!(assigned.len(), 17);
     }
 
     #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
@@ -499,7 +745,7 @@ mod tests {
         .unwrap();
         let rows = [upstream, local];
         let nodes = [(&node, rows.as_slice())];
-        let mut config = batch_config(&nodes, &group_targets(&nodes), &[local], "test-password");
+        let mut config = batch_config(&nodes, &group_targets(&nodes, 1), &[local], "test-password");
         config["outbounds"][1] = json!({
             "tag": route_user(0, 0), "protocol": "freedom", "settings": {"redirect": upstream.to_string()},
         });
@@ -534,6 +780,7 @@ mod tests {
                     Err(e) => panic!("HTTP probe did not arrive: {e}"),
                 }
             };
+            client.set_nonblocking(false).unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
@@ -552,6 +799,7 @@ mod tests {
                 &format!("socks5h://{local}"),
                 &format!("proxy-user = \"{}:test-password\"\n", route_user(0, index)),
                 "http://probe.invalid/generate_204",
+                DEFAULT_TIMEOUT,
                 &control,
             )
             .unwrap()
@@ -565,6 +813,18 @@ mod tests {
     fn parses_node_and_builds_config_for_candidate() {
         let link = "vless://00000000-0000-4000-8000-000000000001@edge.example:8443?type=ws&security=tls&sni=tls.example&host=ws.example&path=%2Fa%3Fb%3Dc#demo";
         let node = Node::parse(link).unwrap();
+        assert_eq!(node.name.as_deref(), Some("demo"));
+        let renamed = Node::parse(&link.replace("#demo", "#ORA-CDN+%E9%A6%99%E6%B8%AF")).unwrap();
+        assert_eq!(renamed.name.as_deref(), Some("ORA-CDN+香港"));
+        assert_eq!(renamed.fingerprint(), node.fingerprint());
+        for fragment in ["", "#", "#%20", "#%FF", "#demo%00"] {
+            assert!(
+                Node::parse(&link.replace("#demo", fragment))
+                    .unwrap()
+                    .name
+                    .is_none()
+            );
+        }
         assert!(node.stream["tlsSettings"].get("echConfigList").is_none());
         assert!(Node::parse(&link.replace("type=ws", "type=grpc")).is_none());
         assert!(Node::parse(&link.replace("#", "&allowInsecure=1#")).is_none());
@@ -577,11 +837,17 @@ mod tests {
         );
         let node = Node::parse(&ech_link).unwrap();
         assert_eq!(node.port, 8443);
-        let rows = ["[2001:db8::1]:2053".parse().unwrap()];
+        let rows = [
+            Endpoint::try_from("[2001:db8::1]:2053".to_owned()).unwrap(),
+            Endpoint::Domain {
+                host: domain_name("Preferred.Example").unwrap(),
+                port: node.port,
+            },
+        ];
         let nodes = [(&node, rows.as_slice())];
         let config = batch_config(
             &nodes,
-            &group_targets(&nodes),
+            &group_targets(&nodes, 1),
             &["127.0.0.1:12345".parse().unwrap()],
             "test-password",
         );
@@ -594,6 +860,23 @@ mod tests {
             "cloudflare-ech.com+https://dns.alidns.com/dns-query"
         );
         assert_eq!(outbound["streamSettings"]["wsSettings"]["path"], "/a?b=c");
+        let domain = &config["outbounds"][2];
+        assert_eq!(
+            domain["settings"]["vnext"][0]["address"],
+            "preferred.example"
+        );
+        assert_eq!(domain["settings"]["vnext"][0]["port"], 8443);
+        assert_eq!(domain["streamSettings"], outbound["streamSettings"]);
+        assert_eq!(domain["streamSettings"]["wsSettings"]["host"], "ws.example");
+        for invalid in [
+            "https://example.com",
+            "example.com:443",
+            "1.2.3.4",
+            "a..example",
+            "%61.example",
+        ] {
+            assert!(domain_name(invalid).is_none());
+        }
         assert_eq!(measurement("204 0.100"), Some(100.0));
         assert_eq!(measurement("302 0.100"), None);
 

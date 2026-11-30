@@ -1,19 +1,22 @@
-import { invoke } from '@tauri-apps/api/core'
+import { api } from '@/desktop/api'
+import { createWriter } from '@/write-queue'
 import { useEffect, useRef, useState } from 'react'
-import { bundledIpLibraries } from '@/bundled-ip-libraries'
 
 const inputs = {
   ips: {
     label: 'IP 列表',
-    fallback: bundledIpLibraries.flatMap(({ entries }) => entries).join('\n'),
-    loadCommand: 'load_ip_list',
-    saveCommand: 'save_ip_list',
+    loadCommand: api.load_ip_list,
+    saveCommand: api.save_ip_list,
   },
   nodes: {
     label: 'VLESS 节点',
-    fallback: '',
-    loadCommand: 'load_vless_nodes',
-    saveCommand: 'save_vless_nodes',
+    loadCommand: api.load_vless_nodes,
+    saveCommand: api.save_vless_nodes,
+  },
+  targets: {
+    label: '待测目标',
+    loadCommand: api.load_xray_targets,
+    saveCommand: api.save_xray_targets,
   },
 }
 
@@ -23,11 +26,12 @@ type StorageStatus = {
 }
 
 export function useProbeInput(desktop: boolean, input: keyof typeof inputs) {
-  const { label, fallback, loadCommand, saveCommand } = inputs[input]
+  const { label, loadCommand, saveCommand } = inputs[input]
   const loading: StorageStatus = { state: 'loading', message: `正在读取本地${label}…` }
-  const [value, setValue] = useState(desktop ? '' : fallback)
+  const [value, setValue] = useState('')
   const draft = useRef(value)
-  const saving = useRef(false)
+  const requested = useRef(value)
+  const [writer] = useState(() => createWriter(saveCommand))
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [status, setStatus] = useState<StorageStatus>(
     desktop ? loading : { state: 'ready', message: '' },
@@ -36,10 +40,11 @@ export function useProbeInput(desktop: boolean, input: keyof typeof inputs) {
   useEffect(() => {
     if (!desktop) return
     let cancelled = false
-    void invoke<string | null>(loadCommand).then(
+    void loadCommand().then(
       (stored) => {
         if (cancelled) return
-        draft.current = stored ?? fallback
+        draft.current = requested.current = stored ?? ''
+        writer.seed(draft.current)
         setValue(draft.current)
         setStatus({ state: 'ready', message: stored === null ? '' : `已载入本地${label}。` })
       },
@@ -50,28 +55,30 @@ export function useProbeInput(desktop: boolean, input: keyof typeof inputs) {
     return () => {
       cancelled = true
     }
-  }, [desktop, fallback, label, loadAttempt, loadCommand])
+  }, [desktop, label, loadAttempt, loadCommand, writer])
 
-  async function save() {
-    if (!desktop || saving.current) return
-    saving.current = true
-    setStatus({ state: 'ready', message: `正在保存${label}…` })
-    // Only one write at a time; edits during a write only need the latest snapshot.
-    let snapshot: string
-    do {
-      snapshot = draft.current
-      try {
-        await invoke(saveCommand, { [input]: snapshot })
-        if (snapshot === draft.current) {
-          setStatus({ state: 'ready', message: `${label}已保存到本地。` })
-        }
-      } catch (err) {
-        if (snapshot === draft.current) {
-          setStatus({ state: 'save-error', message: `保存失败：${String(err)}` })
-        }
-      }
-    } while (snapshot !== draft.current)
-    saving.current = false
+  async function persist() {
+    if (!desktop) return
+    const snapshot = requested.current
+    setStatus({ state: 'ready', message: '正在保存' + label + '…' })
+    try {
+      await writer.save(snapshot)
+      if (snapshot === requested.current)
+        setStatus({
+          state: 'ready',
+          message: snapshot === draft.current ? label + '已保存到本地。' : '',
+        })
+    } catch (err) {
+      if (snapshot === requested.current)
+        setStatus({ state: 'save-error', message: '保存失败：' + String(err) })
+      throw err
+    }
+  }
+  function flush() {
+    if (!desktop || blocked) return Promise.resolve()
+    if (draft.current === requested.current) return writer.flush()
+    requested.current = draft.current
+    return persist()
   }
 
   function edit(change: string | ((current: string) => string)) {
@@ -79,7 +86,15 @@ export function useProbeInput(desktop: boolean, input: keyof typeof inputs) {
     if (next === draft.current) return
     draft.current = next
     setValue(next)
-    void save()
+    setStatus((current) =>
+      current.state === 'ready' && current.message ? { state: 'ready', message: '' } : current,
+    )
+  }
+
+  function commit() {
+    if (draft.current === requested.current) return
+    requested.current = draft.current
+    void persist().catch(() => {})
   }
 
   function retry() {
@@ -87,10 +102,10 @@ export function useProbeInput(desktop: boolean, input: keyof typeof inputs) {
       setStatus(loading)
       setLoadAttempt((attempt) => attempt + 1)
     } else if (status.state === 'save-error') {
-      void save()
+      void persist().catch(() => {})
     }
   }
 
   const blocked = status.state === 'loading' || status.state === 'load-error'
-  return { value, edit, status, retry, blocked }
+  return { value, edit, commit, flush, status, retry, blocked }
 }

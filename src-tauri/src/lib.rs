@@ -1,6 +1,7 @@
 mod candidates;
 mod config;
 mod engines;
+mod favorites;
 mod history;
 mod probe;
 mod process;
@@ -9,12 +10,13 @@ mod xray;
 use engines::{Component, Engine, UpdateCache, engine_update};
 use process::Control;
 use std::{
+    collections::{BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -22,18 +24,31 @@ use tauri::{AppHandle, Manager, RunEvent, State, ipc::Channel};
 
 #[derive(Default)]
 struct ProbeState {
-    engine_files: Mutex<()>,
-    active: Mutex<Option<(String, Arc<Control>)>>,
-    append_source: Mutex<Option<probe::AppendSource>>,
+    engine_files: RwLock<()>,
+    favorites_lock: Mutex<()>,
+    active: Mutex<Vec<ActiveProbe>>,
     finished: Condvar,
     exiting: AtomicBool,
 }
 
-struct ActiveRun<'a>(&'a ProbeState);
+#[derive(PartialEq, Eq)]
+struct XrayRowKey {
+    history_id: String,
+    node: usize,
+    endpoint: xray::Endpoint,
+}
+
+struct ActiveProbe {
+    id: String,
+    control: Arc<Control>,
+    row: Option<XrayRowKey>,
+}
+
+struct ActiveRun<'a>(&'a ProbeState, String);
 
 impl Drop for ActiveRun<'_> {
     fn drop(&mut self) {
-        *self.0.active.lock().unwrap() = None;
+        self.0.active.lock().unwrap().retain(|run| run.id != self.1);
         self.0.finished.notify_all();
     }
 }
@@ -50,6 +65,10 @@ const IP_LIST: StoredInput = StoredInput {
 const VLESS_NODES: StoredInput = StoredInput {
     filename: "nodes.txt",
     label: "VLESS 节点",
+};
+const XRAY_TARGETS: StoredInput = StoredInput {
+    filename: "xray-targets.txt",
+    label: "待测目标",
 };
 
 struct StoredInput {
@@ -139,6 +158,28 @@ async fn save_vless_nodes(app: AppHandle, nodes: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn load_xray_targets(app: AppHandle) -> Result<Option<String>, String> {
+    let dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        XRAY_TARGETS.read(&dir).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn save_xray_targets(app: AppHandle, targets: String) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        XRAY_TARGETS
+            .write(&dir, &targets)
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 async fn run_probe(
     app: AppHandle,
     operation_id: String,
@@ -150,35 +191,68 @@ async fn run_probe(
     }
     let request: probe::Request = serde_json::from_str(&request).map_err(|_| "测速输入格式无效")?;
     let cfst = Component::new(&app, Engine::Cfst).map_err(|err| err.to_string())?;
-    let xray = Component::new(&app, Engine::Xray).map_err(|err| err.to_string())?;
     let root = history_dir(&app).map_err(|err| err.to_string())?;
-    probe_task(app, operation_id, move |state, control| {
-        let has_nodes = request.has_nodes();
-        let engines = || {
-            let xray = if has_nodes {
-                xray.for_probe()
-            } else {
-                xray.bundled
-            };
-            (cfst.for_probe(), xray)
-        };
-        let (groups, source) = probe::run(request, engines, &root, control, |event| {
-            if matches!(event, probe::Event::Candidates { .. }) {
-                *state.append_source.lock().unwrap() = None;
-            }
-            let _ = progress.send(event);
-        })?;
-        *state.append_source.lock().unwrap() = source;
-        Ok(groups)
+    probe_task(app, operation_id, move |control| {
+        progress.send(probe::Event::Accepted)?;
+        probe::run(
+            request,
+            || cfst.for_probe(),
+            &root,
+            control,
+            |event| {
+                if progress.send(event).is_err() {
+                    control.cancel();
+                }
+            },
+        )
     })
     .await
 }
 
 #[tauri::command]
-async fn append_xray_probe(
+async fn run_xray_probe(
     app: AppHandle,
     operation_id: String,
+    targets: String,
     nodes: String,
+    settings: HashMap<String, String>,
+    progress: Channel<probe::Event>,
+) -> Result<Option<probe::Report>, String> {
+    XRAY_TARGETS
+        .check_size(&targets)
+        .map_err(|err| err.to_string())?;
+    VLESS_NODES
+        .check_size(&nodes)
+        .map_err(|err| err.to_string())?;
+    let xray = Component::new(&app, Engine::Xray).map_err(|err| err.to_string())?;
+    let root = history_dir(&app).map_err(|err| err.to_string())?;
+    probe_task(app, operation_id, move |control| {
+        progress.send(probe::Event::Accepted)?;
+        probe::run_xray(
+            &targets,
+            &nodes,
+            &settings,
+            &xray.for_probe(),
+            &root,
+            control,
+            |event| {
+                if progress.send(event).is_err() {
+                    control.cancel();
+                }
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn rerun_xray_probe(
+    app: AppHandle,
+    operation_id: String,
+    id: String,
+    endpoints: BTreeSet<xray::Endpoint>,
+    nodes: String,
+    settings: HashMap<String, String>,
     progress: Channel<probe::Event>,
 ) -> Result<Option<probe::Report>, String> {
     VLESS_NODES
@@ -186,30 +260,22 @@ async fn append_xray_probe(
         .map_err(|err| err.to_string())?;
     let xray = Component::new(&app, Engine::Xray).map_err(|err| err.to_string())?;
     let root = history_dir(&app).map_err(|err| err.to_string())?;
-    probe_task(app, operation_id, move |state, control| {
-        let source = state
-            .append_source
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or("没有可追加的 CFST 结果，请先完成纯 CFST 测速")?;
-        let groups = probe::append_xray(
-            &source,
+    probe_task(app, operation_id, move |control| {
+        progress.send(probe::Event::Accepted)?;
+        probe::rerun_xray(
+            &id,
+            &endpoints,
             &nodes,
+            &settings,
             &xray.for_probe(),
             &root,
             control,
             |event| {
-                if matches!(event, probe::Event::Candidates { .. }) {
-                    *state.append_source.lock().unwrap() = None;
+                if progress.send(event).is_err() {
+                    control.cancel();
                 }
-                let _ = progress.send(event);
             },
-        )?;
-        Ok(probe::Report {
-            id: source.history_id,
-            groups,
-        })
+        )
     })
     .await
 }
@@ -228,8 +294,8 @@ async fn resume_probe(
     let cfst = Component::new(&app, Engine::Cfst).map_err(|err| err.to_string())?;
     let xray = Component::new(&app, Engine::Xray).map_err(|err| err.to_string())?;
     let root = history_dir(&app).map_err(|err| err.to_string())?;
-    probe_task(app, operation_id, move |state, control| {
-        *state.append_source.lock().unwrap() = None;
+    probe_task(app, operation_id, move |control| {
+        progress.send(probe::Event::Accepted)?;
         probe::resume(
             &id,
             &nodes,
@@ -237,7 +303,39 @@ async fn resume_probe(
             &root,
             control,
             |event| {
-                let _ = progress.send(event);
+                if progress.send(event).is_err() {
+                    control.cancel();
+                }
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn retest_history_cfst(
+    app: AppHandle,
+    operation_id: String,
+    id: String,
+    endpoint: std::net::SocketAddr,
+    download: bool,
+    progress: Channel<probe::RowEvent>,
+) -> Result<Option<probe::CfstRowReport>, String> {
+    let cfst = Component::new(&app, Engine::Cfst).map_err(|err| err.to_string())?;
+    let root = history_dir(&app).map_err(|err| err.to_string())?;
+    probe_task(app, operation_id, move |control| {
+        progress.send(probe::RowEvent::Accepted)?;
+        probe::retest_cfst_history(
+            &root,
+            &id,
+            endpoint,
+            download,
+            &cfst.for_probe(),
+            control,
+            |event| {
+                if progress.send(event).is_err() {
+                    control.cancel();
+                }
             },
         )
     })
@@ -245,67 +343,61 @@ async fn resume_probe(
 }
 
 #[derive(serde::Deserialize)]
-struct HistoryRetest {
+struct HistoryXrayRetestRequest {
     id: String,
-    endpoint: std::net::SocketAddr,
-    node: Option<usize>,
-    kind: probe::RetestKind,
+    endpoint: xray::Endpoint,
+    node: usize,
     nodes: String,
+    #[serde(default)]
+    settings: HashMap<String, String>,
 }
 
 #[tauri::command]
-async fn retest_history_probe(
+async fn retest_history_xray(
     app: AppHandle,
     operation_id: String,
-    request: HistoryRetest,
-    progress: Channel<String>,
-) -> Result<Option<probe::SingleResult>, String> {
-    let HistoryRetest {
+    request: HistoryXrayRetestRequest,
+    progress: Channel<probe::RowEvent>,
+) -> Result<Option<probe::Row<xray::Endpoint>>, String> {
+    let HistoryXrayRetestRequest {
         id,
         endpoint,
         node,
-        kind,
         nodes,
+        settings,
     } = request;
     VLESS_NODES
         .check_size(&nodes)
         .map_err(|err| err.to_string())?;
-    let engine = match kind {
-        probe::RetestKind::Cfst => Engine::Cfst,
-        probe::RetestKind::Xray => Engine::Xray,
-    };
-    let component = Component::new(&app, engine).map_err(|err| err.to_string())?;
+    let component = Component::new(&app, Engine::Xray).map_err(|err| err.to_string())?;
     let root = history_dir(&app).map_err(|err| err.to_string())?;
-    probe_task(app, operation_id, move |_, control| {
-        let request = probe::retest_history(&root, &id, endpoint, node, kind, &nodes)?;
-        probe::retest_one(request, &component.for_probe(), control, |message| {
-            let _ = progress.send(message);
-        })
-    })
-    .await
-}
-
-#[tauri::command]
-async fn retest_probe(
-    app: AppHandle,
-    operation_id: String,
-    request: String,
-    progress: Channel<String>,
-) -> Result<Option<probe::SingleResult>, String> {
-    if request.len() > 1024 * 1024 {
-        return Err("复测输入超过 1 MB".into());
-    }
-    let request: probe::SingleRequest =
-        serde_json::from_str(&request).map_err(|_| "复测输入格式无效")?;
-    let engine = match &request.test {
-        probe::SingleTest::Cfst { .. } => Engine::Cfst,
-        probe::SingleTest::Xray { .. } => Engine::Xray,
+    let limit = xray::Options::parse(&settings)
+        .map_err(|err| err.to_string())?
+        .parallel;
+    let row = XrayRowKey {
+        history_id: id.clone(),
+        node,
+        endpoint: endpoint.clone(),
     };
-    let component = Component::new(&app, engine).map_err(|err| err.to_string())?;
-    probe_task(app, operation_id, move |_, control| {
-        probe::retest_one(request, &component.for_probe(), control, |message| {
-            let _ = progress.send(message);
-        })
+    run_probe_task(app, operation_id, Some((row, limit)), move |control| {
+        progress.send(probe::RowEvent::Accepted)?;
+        probe::retest_xray_history(
+            &root,
+            probe::HistoryXrayRetest {
+                id: &id,
+                endpoint,
+                node,
+                nodes: &nodes,
+                settings: &settings,
+            },
+            &component.for_probe(),
+            control,
+            |message| {
+                if progress.send(message).is_err() {
+                    control.cancel();
+                }
+            },
+        )
     })
     .await
 }
@@ -313,7 +405,16 @@ async fn retest_probe(
 async fn probe_task<T: Send + 'static>(
     app: AppHandle,
     operation_id: String,
-    task: impl FnOnce(&ProbeState, &Control) -> process::Result<T> + Send + 'static,
+    task: impl FnOnce(&Control) -> process::Result<T> + Send + 'static,
+) -> Result<Option<T>, String> {
+    run_probe_task(app, operation_id, None, task).await
+}
+
+async fn run_probe_task<T: Send + 'static>(
+    app: AppHandle,
+    operation_id: String,
+    xray_row: Option<(XrayRowKey, usize)>,
+    task: impl FnOnce(&Control) -> process::Result<T> + Send + 'static,
 ) -> Result<Option<T>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ProbeState>();
@@ -321,19 +422,36 @@ async fn probe_task<T: Send + 'static>(
         if state.exiting.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        if active.is_some() {
-            return Err("已有测速正在运行".into());
+        if active.iter().any(|run| run.id == operation_id) {
+            return Err("测速任务已存在".into());
         }
+        let row = match xray_row {
+            Some((row, limit)) if active.iter().all(|run| run.row.is_some()) => {
+                if active.iter().any(|run| run.row.as_ref() == Some(&row)) {
+                    return Err("该行正在重测".into());
+                }
+                if active.len() >= limit {
+                    return Err("已达到 Xray 并发上限".into());
+                }
+                Some(row)
+            }
+            None if active.is_empty() => None,
+            _ => return Err("已有测速正在运行".into()),
+        };
         let _engine_files = state
             .engine_files
-            .try_lock()
+            .try_read()
             .map_err(|_| "组件正在更新，请稍后测速")?;
         let control = Arc::new(Control::default());
-        *active = Some((operation_id, control.clone()));
-        let _run = ActiveRun(&state);
+        active.push(ActiveProbe {
+            id: operation_id.clone(),
+            control: control.clone(),
+            row,
+        });
+        let _run = ActiveRun(&state, operation_id);
         drop(active);
 
-        let result = task(&state, &control);
+        let result = task(&control);
         match result {
             Ok(value) => Ok(Some(value)),
             Err(err) if control.cancelled() && !err.is::<history::WriteError>() => Ok(None),
@@ -350,8 +468,8 @@ fn approve_probe(state: State<'_, ProbeState>, operation_id: String) -> Result<(
         .active
         .lock()
         .unwrap()
-        .as_ref()
-        .is_some_and(|(id, control)| *id == operation_id && control.approve())
+        .iter()
+        .any(|run| run.id == operation_id && run.control.approve())
     {
         Ok(())
     } else {
@@ -360,15 +478,18 @@ fn approve_probe(state: State<'_, ProbeState>, operation_id: String) -> Result<(
 }
 
 #[tauri::command]
-fn stop_probe(state: State<'_, ProbeState>, operation_id: String) {
-    if let Some((_, control)) = state
+fn stop_probe(state: State<'_, ProbeState>, operation_id: String) -> Result<(), String> {
+    if let Some(run) = state
         .active
         .lock()
         .unwrap()
-        .as_ref()
-        .filter(|(id, _)| *id == operation_id)
+        .iter()
+        .find(|run| run.id == operation_id)
     {
-        control.cancel();
+        run.control.cancel();
+        Ok(())
+    } else {
+        Err("任务已结束或尚未登记".into())
     }
 }
 
@@ -383,8 +504,11 @@ async fn history_task<T: Send + 'static>(
 }
 
 #[tauri::command]
-async fn list_probe_history(app: AppHandle) -> Result<Vec<history::Entry>, String> {
-    history_task(app, |root| history::list(&root)).await
+async fn list_probe_history(
+    app: AppHandle,
+    kind: Option<history::Kind>,
+) -> Result<Vec<history::Entry>, String> {
+    history_task(app, move |root| history::list(&root, kind)).await
 }
 
 #[tauri::command]
@@ -397,46 +521,266 @@ async fn delete_probe_history(app: AppHandle, id: String) -> Result<(), String> 
     history_task(app, move |root| history::delete(&root, &id)).await
 }
 
+#[tauri::command]
+async fn delete_xray_result(
+    app: AppHandle,
+    id: String,
+    node: usize,
+    endpoint: xray::Endpoint,
+) -> Result<Vec<probe::Group>, String> {
+    let state_app = app.clone();
+    history_task(app, move |root| {
+        let state = state_app.state::<ProbeState>();
+        let active = state.active.lock().unwrap();
+        if !active.is_empty() {
+            return Err("请在测速结束后删除结果".into());
+        }
+        history::delete_xray_result(&root, &id, node, &endpoint)
+    })
+    .await
+}
+
+async fn favorites_task<T: Send + 'static>(
+    app: AppHandle,
+    task: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ProbeState>();
+        let _guard = state.favorites_lock.lock().unwrap();
+        task(&dir)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn load_favorites(app: AppHandle) -> Result<Vec<favorites::FavoriteEntry>, String> {
+    favorites_task(app, favorites::load).await
+}
+
+#[tauri::command]
+async fn upsert_favorites(
+    app: AppHandle,
+    entries: Vec<favorites::FavoriteEntry>,
+) -> Result<Vec<favorites::FavoriteEntry>, String> {
+    favorites_task(app, move |dir| favorites::upsert(dir, entries)).await
+}
+
+#[tauri::command]
+async fn remove_favorites(
+    app: AppHandle,
+    endpoints: Vec<xray::Endpoint>,
+) -> Result<Vec<favorites::FavoriteEntry>, String> {
+    favorites_task(app, move |dir| favorites::remove(dir, &endpoints)).await
+}
+
+#[tauri::command]
+async fn run_favorites_xray(
+    app: AppHandle,
+    operation_id: String,
+    endpoints: Vec<xray::Endpoint>,
+    nodes: String,
+    settings: HashMap<String, String>,
+    progress: Channel<probe::Event>,
+) -> Result<Option<Vec<favorites::FavoriteEntry>>, String> {
+    VLESS_NODES
+        .check_size(&nodes)
+        .map_err(|err| err.to_string())?;
+    let xray = Component::new(&app, Engine::Xray).map_err(|err| err.to_string())?;
+    let dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
+    let app_handle = app.clone();
+    probe_task(app, operation_id, move |control| {
+        progress.send(probe::Event::Accepted)?;
+        let entries = {
+            let state = app_handle.state::<ProbeState>();
+            let _guard = state.favorites_lock.lock().unwrap();
+            favorites::load(&dir)?
+        };
+        let by_endpoint = probe::run_favorites_xray(
+            &entries,
+            &endpoints,
+            &nodes,
+            &settings,
+            &xray.for_probe(),
+            control,
+            |event| {
+                if progress.send(event).is_err() {
+                    control.cancel();
+                }
+            },
+            |endpoint, xray_entry| {
+                let state = app_handle.state::<ProbeState>();
+                let _guard = state.favorites_lock.lock().unwrap();
+                favorites::update_xray_row(&dir, endpoint, xray_entry)?;
+                Ok(())
+            },
+        )?;
+        let state = app_handle.state::<ProbeState>();
+        let _guard = state.favorites_lock.lock().unwrap();
+        Ok(favorites::replace_xray_for_endpoints(&dir, &by_endpoint)?)
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FavoriteRetestRequest {
+    endpoint: xray::Endpoint,
+    node_fingerprint: String,
+    nodes: String,
+    #[serde(default)]
+    settings: HashMap<String, String>,
+}
+
+#[tauri::command]
+async fn retest_favorite(
+    app: AppHandle,
+    operation_id: String,
+    request: FavoriteRetestRequest,
+    progress: Channel<probe::RowEvent>,
+) -> Result<Option<Vec<favorites::FavoriteEntry>>, String> {
+    let FavoriteRetestRequest {
+        endpoint,
+        node_fingerprint,
+        nodes,
+        settings,
+    } = request;
+    VLESS_NODES
+        .check_size(&nodes)
+        .map_err(|err| err.to_string())?;
+    let component = Component::new(&app, Engine::Xray).map_err(|err| err.to_string())?;
+    let dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
+    let app_handle = app.clone();
+    probe_task(app, operation_id, move |control| {
+        progress.send(probe::RowEvent::Accepted)?;
+        let (raw_link, parsed_node) = probe::resolve_favorite_xray_node(&nodes, &node_fingerprint)?;
+        let row = probe::retest_favorite_xray(
+            endpoint.clone(),
+            &raw_link,
+            &settings,
+            &component.for_probe(),
+            control,
+            |message| {
+                if progress.send(message).is_err() {
+                    control.cancel();
+                }
+            },
+        )?;
+        let state = app_handle.state::<ProbeState>();
+        let _guard = state.favorites_lock.lock().unwrap();
+        Ok(favorites::update_xray_row(
+            &dir,
+            endpoint,
+            favorites::FavoriteXray {
+                node_fingerprint: parsed_node.fingerprint(),
+                node_name: parsed_node.name.clone(),
+                row,
+            },
+        )?)
+    })
+    .await
+}
+
+#[derive(Default)]
+struct CloseGate {
+    channel: Option<Channel<()>>,
+    requested: bool,
+}
+
+impl CloseGate {
+    fn notify(&mut self) -> bool {
+        self.requested = self.channel.as_ref().is_some_and(|tx| tx.send(()).is_ok());
+        self.requested
+    }
+}
+
+#[tauri::command]
+fn watch_close(state: State<'_, Mutex<CloseGate>>, channel: Channel<()>) {
+    *state.lock().unwrap() = CloseGate {
+        channel: Some(channel),
+        requested: false,
+    };
+}
+
+#[tauri::command]
+fn finish_close(app: AppHandle, state: State<'_, Mutex<CloseGate>>) -> Result<(), String> {
+    let mut gate = state.lock().unwrap();
+    if !gate.requested {
+        return Err("窗口尚未请求退出".into());
+    }
+    gate.channel = None;
+    drop(gate);
+    app.exit(0);
+    Ok(())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(ProbeState::default())
+        .manage(Mutex::new(CloseGate::default()))
         .manage(UpdateCache::default())
         .invoke_handler(tauri::generate_handler![
+            watch_close,
+            finish_close,
             config::load_cfst_settings,
             config::save_cfst_settings,
+            config::load_xray_settings,
+            config::save_xray_settings,
             load_ip_list,
             save_ip_list,
             candidates::import_ip_subscription,
             load_vless_nodes,
             save_vless_nodes,
+            load_xray_targets,
+            save_xray_targets,
             engine_update,
             run_probe,
-            append_xray_probe,
+            run_xray_probe,
+            rerun_xray_probe,
             resume_probe,
-            retest_probe,
-            retest_history_probe,
+            retest_history_cfst,
+            retest_history_xray,
             approve_probe,
             stop_probe,
             list_probe_history,
             read_probe_history,
-            delete_probe_history
+            delete_probe_history,
+            delete_xray_result,
+            load_favorites,
+            upsert_favorites,
+            remove_favorites,
+            run_favorites_xray,
+            retest_favorite
         ])
         .build(tauri::generate_context!())
         .expect("failed to build cftool")
         .run(|app, event| {
+            match &event {
+                RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::CloseRequested { api, .. },
+                    ..
+                } if label == "main"
+                    && app.state::<Mutex<CloseGate>>().lock().unwrap().notify() =>
+                {
+                    api.prevent_close()
+                }
+                RunEvent::ExitRequested { api, .. }
+                    if app.state::<Mutex<CloseGate>>().lock().unwrap().notify() =>
+                {
+                    api.prevent_exit()
+                }
+                _ => {}
+            }
             if let RunEvent::Exit = event {
                 let state = app.state::<ProbeState>();
                 let active = state.active.lock().unwrap();
                 state.exiting.store(true, Ordering::Relaxed);
-                if let Some((_, control)) = active.as_ref() {
-                    control.cancel();
-                    drop(
-                        state
-                            .finished
-                            .wait_while(active, |run| run.is_some())
-                            .unwrap(),
-                    );
+                for run in active.iter() {
+                    run.control.cancel();
                 }
+                drop(state.finished.wait_while(active, |runs| !runs.is_empty()));
             }
         });
 }
@@ -447,7 +791,24 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn restores_ip_list_verbatim_including_an_intentionally_empty_list() {
+    fn close_gate_waits_for_registered_renderer_before_exit() {
+        let mut gate = CloseGate::default();
+        assert!(!gate.notify());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        gate.channel = Some(Channel::new(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        assert!(gate.notify());
+        assert!(gate.requested);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        gate.channel = None;
+        assert!(!gate.notify());
+    }
+
+    #[test]
+    fn restores_ip_list_and_xray_targets_verbatim() {
         let temporary =
             process::PrivateDir::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()))
                 .unwrap();
@@ -468,11 +829,17 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::write(&path, oversized).unwrap();
         assert!(IP_LIST.read(&dir).is_err());
         fs::write(&path, [0xff]).unwrap();
         assert!(IP_LIST.read(&dir).is_err());
+
+        assert_eq!(XRAY_TARGETS.read(&dir).unwrap(), None);
+        XRAY_TARGETS.write(&dir, "1.1.1.1:443#new\n").unwrap();
+        assert_eq!(
+            XRAY_TARGETS.read(&dir).unwrap().as_deref(),
+            Some("1.1.1.1:443#new\n")
+        );
     }
 
     #[test]

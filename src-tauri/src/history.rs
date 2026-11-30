@@ -1,7 +1,7 @@
 use crate::{
     probe::{CandidateGroup, CandidateItem, Group, Row, sort_cfst},
     process::{Control, PrivateDir, Result},
-    xray,
+    xray::{self, Endpoint},
 };
 use chrono::{NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,14 +9,21 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufReader, BufWriter, Write},
-    net::SocketAddr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use uuid::Uuid;
 
 const TIME_FORMAT: &str = "%Y%m%dT%H%M%S%.3fZ";
 const VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Cfst,
+    Xray,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -26,7 +33,6 @@ pub enum Status {
     Interrupted,
     Failed,
     Completed,
-    Unavailable,
 }
 
 impl Status {
@@ -43,6 +49,8 @@ impl Status {
 pub struct NodeRef {
     pub default_port: u16,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -58,7 +66,6 @@ pub struct Scan {
     pub port: u16,
     pub items: Vec<CandidateItem>,
     pub batches: Vec<Batch>,
-    pub next_size: usize,
 }
 
 impl Scan {
@@ -73,73 +80,111 @@ impl Scan {
 
 #[derive(Deserialize, Serialize)]
 pub struct Retest {
-    pub endpoint: SocketAddr,
-    pub row: Option<Row>,
+    pub endpoint: Endpoint,
+    pub row: Option<Row<Endpoint>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    // Keep the last saved result until its replacement is ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rerun: bool,
+}
+
+impl Retest {
+    pub fn pending(&self) -> bool {
+        self.rerun || self.row.is_none()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
     version: u32,
+    pub kind: Kind,
     pub status: Status,
     pub settings: HashMap<String, String>,
-    pub inherited_port: Option<u16>,
-    pub source_id: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub appended_xray: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scans: Vec<Scan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<NodeRef>,
-    // Indexed by original node order. None means CFST hasn't finalized the target list yet.
-    pub retests: Option<Vec<Vec<Retest>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retests: Vec<Vec<Retest>>,
 }
 
 impl Record {
-    pub fn new(
-        settings: HashMap<String, String>,
-        inherited_port: Option<u16>,
-        scans: Vec<Scan>,
-        nodes: Vec<NodeRef>,
-    ) -> Self {
+    pub fn new_cfst(settings: HashMap<String, String>, scans: Vec<Scan>) -> Self {
         Self {
             version: VERSION,
+            kind: Kind::Cfst,
             status: Status::Running,
             settings,
-            inherited_port,
-            source_id: None,
-            appended_xray: false,
             scans,
-            nodes,
-            retests: None,
+            nodes: Vec::new(),
+            retests: Vec::new(),
         }
     }
 
-    fn group_ports(&self) -> impl Iterator<Item = (Option<usize>, u16)> + '_ {
-        self.scans
-            .first()
-            .filter(|_| self.nodes.is_empty() || self.appended_xray)
-            .map(|scan| (None, scan.default_port))
-            .into_iter()
-            .chain(
-                self.nodes
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, node)| (Some(idx + 1), node.default_port)),
-            )
+    pub fn new_xray(
+        settings: HashMap<String, String>,
+        nodes: Vec<NodeRef>,
+        retests: Vec<Vec<Retest>>,
+    ) -> Self {
+        Self {
+            version: VERSION,
+            kind: Kind::Xray,
+            status: Status::Running,
+            settings,
+            scans: Vec::new(),
+            nodes,
+            retests,
+        }
     }
 
     pub fn candidates(&self) -> Vec<CandidateGroup> {
-        self.group_ports()
-            .map(|(node, default_port)| CandidateGroup {
-                node,
-                default_port,
-                items: self
-                    .scans
-                    .iter()
-                    .filter(|scan| scan.default_port == default_port)
-                    .flat_map(|scan| scan.items.iter().cloned())
-                    .collect(),
-            })
-            .collect()
+        match self.kind {
+            Kind::Cfst => self
+                .scans
+                .first()
+                .map(|first| {
+                    let default_port = first.default_port;
+                    let items = self
+                        .scans
+                        .iter()
+                        .filter(|scan| scan.default_port == default_port)
+                        .flat_map(|scan| &scan.items)
+                        .map(|item| CandidateItem {
+                            endpoint: item.endpoint.to_string(),
+                            notes: item.notes.clone(),
+                        })
+                        .collect();
+                    vec![CandidateGroup {
+                        node: None,
+                        node_name: None,
+                        default_port,
+                        items,
+                    }]
+                })
+                .unwrap_or_default(),
+            Kind::Xray => self
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(idx, node)| CandidateGroup {
+                    node: Some(idx + 1),
+                    node_name: node.name.clone(),
+                    default_port: node.default_port,
+                    items: self
+                        .retests
+                        .get(idx)
+                        .into_iter()
+                        .flatten()
+                        .map(|test| CandidateItem {
+                            endpoint: test.endpoint.to_string(),
+                            notes: test.notes.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
     }
 
     pub fn scans_by_default(&self) -> BTreeMap<u16, Vec<Row>> {
@@ -153,27 +198,61 @@ impl Record {
                     .cloned(),
             );
         }
+        let download = self
+            .settings
+            .get("download")
+            .is_some_and(|value| value == "yes");
         for rows in all.values_mut() {
-            sort_cfst(rows);
+            sort_cfst(rows, download);
         }
         all
     }
 
     pub fn groups(&self) -> Vec<Group> {
-        let scans = self.scans_by_default();
-        self.group_ports()
-            .map(|(node, default)| {
-                let cfst = scans.get(&default).cloned().unwrap_or_default();
-                let mut xray: Vec<_> = node
-                    .and_then(|idx| self.retests.as_ref()?.get(idx - 1))
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|test| test.row.clone())
-                    .collect();
-                xray::sort_results(&mut xray);
-                Group { node, cfst, xray }
-            })
-            .collect()
+        match self.kind {
+            Kind::Cfst => {
+                let scans = self.scans_by_default();
+                self.scans
+                    .first()
+                    .map(|first| {
+                        let cfst = scans.get(&first.default_port).cloned().unwrap_or_default();
+                        vec![Group {
+                            node_fingerprint: None,
+                            node: None,
+                            node_name: None,
+                            cfst,
+                            xray: Vec::new(),
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
+            Kind::Xray => self
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(idx, node)| {
+                    let mut xray: Vec<_> = self
+                        .retests
+                        .get(idx)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|test| {
+                            let mut row = test.row.clone()?;
+                            row.notes.clone_from(&test.notes);
+                            Some(row)
+                        })
+                        .collect();
+                    xray::sort_results(&mut xray);
+                    Group {
+                        node_fingerprint: Some(node.fingerprint.clone()),
+                        node: Some(idx + 1),
+                        node_name: node.name.clone(),
+                        cfst: Vec::new(),
+                        xray,
+                    }
+                })
+                .collect(),
+        }
     }
 
     // Don't execute a record with inconsistent boundaries or target identities.
@@ -181,87 +260,83 @@ impl Record {
         if self.version != VERSION {
             return Err("不支持此测速历史版本".into());
         }
-        if self.status == Status::Unavailable {
-            return Err("测速历史状态无效".into());
-        }
-        if self.appended_xray && (self.nodes.is_empty() || self.retests.is_none()) {
-            return Err("测速历史缺少追加 Xray 计划".into());
-        }
-        let mut groups = BTreeSet::new();
-        let mut qualified = BTreeMap::<_, BTreeSet<_>>::new();
-        for scan in &self.scans {
-            let mut start = 0;
-            let mut ips = BTreeSet::new();
-            if scan.port == 0
-                || scan.default_port == 0
-                || scan.items.is_empty()
-                || scan.next_size == 0
-                || !groups.insert((scan.default_port, scan.port))
-                || scan.items.iter().any(|item| {
-                    item.endpoint.port() != scan.port || !ips.insert(item.endpoint.ip())
-                })
-            {
-                return Err("CFST 历史计划无效".into());
-            }
-            for (idx, batch) in scan.batches.iter().enumerate() {
-                if batch.end <= start
-                    || batch.end > scan.items.len()
-                    || batch.rows.is_none() && idx + 1 != scan.batches.len()
-                {
-                    return Err("CFST 历史检查点无效".into());
+        match self.kind {
+            Kind::Cfst => {
+                if self.scans.is_empty() || !self.nodes.is_empty() || !self.retests.is_empty() {
+                    return Err("CFST 历史结构无效".into());
                 }
-                if let Some(rows) = &batch.rows {
-                    let allowed: BTreeSet<_> = scan.items[start..batch.end]
-                        .iter()
-                        .map(|item| item.endpoint)
-                        .collect();
-                    let qualified = qualified.entry(scan.default_port).or_default();
-                    if rows.iter().any(|row| {
-                        !allowed.contains(&row.endpoint) || !qualified.insert(row.endpoint)
-                    }) {
-                        return Err("CFST 检查点含未知或重复的入口".into());
+                let mut groups = BTreeSet::new();
+                for scan in &self.scans {
+                    let mut start = 0;
+                    let mut ips = BTreeSet::new();
+                    if scan.port == 0
+                        || scan.default_port == 0
+                        || scan.items.is_empty()
+                        || !groups.insert((scan.default_port, scan.port))
+                        || scan.items.iter().any(|item| {
+                            item.endpoint.port() != scan.port || !ips.insert(item.endpoint.ip())
+                        })
+                    {
+                        return Err("CFST 历史计划无效".into());
+                    }
+                    let mut qualified = BTreeSet::new();
+                    for (idx, batch) in scan.batches.iter().enumerate() {
+                        if batch.end <= start
+                            || batch.end > scan.items.len()
+                            || batch.rows.is_none() && idx + 1 != scan.batches.len()
+                        {
+                            return Err("CFST 历史检查点无效".into());
+                        }
+                        if let Some(rows) = &batch.rows {
+                            let allowed: BTreeSet<_> = scan.items[start..batch.end]
+                                .iter()
+                                .map(|item| item.endpoint)
+                                .collect();
+                            if rows.iter().any(|row| {
+                                !allowed.contains(&row.endpoint) || !qualified.insert(row.endpoint)
+                            }) {
+                                return Err("CFST 检查点含未知或重复的入口".into());
+                            }
+                        }
+                        start = batch.end;
                     }
                 }
-                start = batch.end;
+                if self.status == Status::Completed
+                    && !self
+                        .scans
+                        .iter()
+                        .all(|scan| scan.done_end() == scan.items.len())
+                {
+                    return Err("测速历史缺少已完成的 CFST 检查点".into());
+                }
             }
-        }
-        if groups.is_empty()
-            || self.nodes.iter().any(|node| {
-                !groups
-                    .iter()
-                    .any(|(default, _)| *default == node.default_port)
-            })
-        {
-            return Err("测速历史缺少分组".into());
-        }
-        if self.retests.is_some() || self.status == Status::Completed {
-            if self
-                .scans
-                .iter()
-                .any(|scan| scan.done_end() != scan.items.len())
-            {
-                return Err("测速历史缺少已完成的 CFST 检查点".into());
-            }
-            let retests = self.retests.as_ref().ok_or("测速历史缺少 Xray 计划")?;
-            if retests.len() != self.nodes.len()
-                || retests.iter().zip(&self.nodes).any(|(tests, node)| {
+            Kind::Xray => {
+                if !self.scans.is_empty()
+                    || self.nodes.is_empty()
+                    || self.retests.len() != self.nodes.len()
+                    || (self.status != Status::Completed && self.retests.iter().all(Vec::is_empty))
+                    || self.retests.iter().map(Vec::len).sum::<usize>()
+                        > crate::probe::MAX_XRAY_TESTS
+                {
+                    return Err("Xray 历史结构无效".into());
+                }
+                for (tests, node) in self.retests.iter().zip(&self.nodes) {
+                    if node.default_port == 0 {
+                        return Err("Xray 历史节点端口无效".into());
+                    }
                     let mut seen = BTreeSet::new();
-                    tests.len() > xray::TOP
-                        || tests.iter().any(|test| {
-                            !qualified
-                                .get(&node.default_port)
-                                .is_some_and(|rows| rows.contains(&test.endpoint))
-                                || !seen.insert(test.endpoint)
-                                || match &test.row {
-                                    Some(row) => {
-                                        row.endpoint != test.endpoint || row.sent != xray::ROUNDS
-                                    }
-                                    None => self.status == Status::Completed,
-                                }
-                        })
-                })
-            {
-                return Err("Xray 历史检查点无效".into());
+                    for test in tests {
+                        if !seen.insert(&test.endpoint)
+                            || (test.pending() && self.status == Status::Completed)
+                            || match &test.row {
+                                Some(row) => row.endpoint != test.endpoint || row.sent == 0,
+                                None => false,
+                            }
+                        {
+                            return Err("Xray 历史检查点无效".into());
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -272,12 +347,13 @@ impl Record {
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     pub id: String,
+    pub kind: Kind,
     started_at: i64,
     pub status: Status,
 }
 
 impl Entry {
-    fn parse(id: &str, status: Status) -> Option<Self> {
+    fn parse(id: &str, kind: Kind, status: Status) -> Option<Self> {
         let (time, suffix) = id.split_once('-')?;
         let timestamp = NaiveDateTime::parse_from_str(time, TIME_FORMAT).ok()?;
         if timestamp.format(TIME_FORMAT).to_string() != time
@@ -287,6 +363,7 @@ impl Entry {
         }
         Some(Self {
             id: id.into(),
+            kind,
             started_at: timestamp.and_utc().timestamp_millis(),
             status,
         })
@@ -301,18 +378,46 @@ pub fn new_id() -> String {
     )
 }
 
-// Serialize write/delete across app instances as well as across Xray worker lanes.
-pub fn lock(root: &Path) -> Result<File> {
+fn lock_file(root: &Path, name: &str) -> Result<File> {
     DirBuilder::new().recursive(true).mode(0o700).create(root)?;
     check_root(root)?;
-    let file = OpenOptions::new()
+    Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
-        .open(root.join(".lock"))?;
-    match file.try_lock() {
+        .open(root.join(name))?)
+}
+
+pub fn lock(root: &Path) -> Result<File> {
+    lock_history(root, false)
+}
+
+pub fn lock_xray_row(root: &Path) -> Result<File> {
+    lock_history(root, true)
+}
+
+pub fn lock_xray_write(root: &Path, control: &Control) -> Result<File> {
+    let file = lock_file(root, ".xray-write.lock")?;
+    loop {
+        control.check()?;
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => control.sleep(Duration::from_millis(10))?,
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+    }
+}
+
+// Row probes share the history lock but exclude round changes and deletion across app instances.
+fn lock_history(root: &Path, shared: bool) -> Result<File> {
+    let file = lock_file(root, ".lock")?;
+    match if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    } {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err("另一轮测速正在使用历史，请稍后重试".into()),
         Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
@@ -365,7 +470,7 @@ pub fn save(
 }
 
 fn json_path(root: &Path, id: &str) -> Result<PathBuf> {
-    Entry::parse(id, Status::Running).ok_or("无效的测速记录编号")?;
+    Entry::parse(id, Kind::Cfst, Status::Running).ok_or("无效的测速记录编号")?;
     check_root(root)?;
     Ok(root.join(format!("{id}.json")))
 }
@@ -383,7 +488,7 @@ pub fn load(root: &Path, id: &str) -> Result<Record> {
     Ok(record)
 }
 
-pub fn list(root: &Path) -> Result<Vec<Entry>> {
+pub fn list(root: &Path, kind_filter: Option<Kind>) -> Result<Vec<Entry>> {
     match fs::symlink_metadata(root) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Ok(meta) if meta.is_dir() => (),
@@ -393,6 +498,7 @@ pub fn list(root: &Path) -> Result<Vec<Entry>> {
     #[derive(Deserialize)]
     struct Header {
         version: u32,
+        kind: Kind,
         status: Status,
     }
     let mut records = Vec::new();
@@ -400,17 +506,15 @@ pub fn list(root: &Path) -> Result<Vec<Entry>> {
         let file = file?;
         let name = file.file_name();
         let Some(name) = name.to_str() else { continue };
-        let kind = file.file_type()?;
-        if kind.is_file()
+        let file_type = file.file_type()?;
+        if file_type.is_file()
             && let Some(id) = name.strip_suffix(".json")
-            && let Some(mut entry) = Entry::parse(id, Status::Unavailable)
-        {
-            if let Ok(header) = record_reader(&file.path())
+            && let Ok(header) = record_reader(&file.path())
                 .and_then(|file| Ok(serde_json::from_reader::<_, Header>(file)?))
-                && header.version == VERSION
-            {
-                entry.status = header.status.in_history();
-            }
+            && header.version == VERSION
+            && kind_filter.is_none_or(|k| k == header.kind)
+            && let Some(entry) = Entry::parse(id, header.kind, header.status.in_history())
+        {
             records.push(entry);
         }
     }
@@ -421,43 +525,74 @@ pub fn list(root: &Path) -> Result<Vec<Entry>> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Detail {
+    kind: Kind,
     status: Status,
+    settings: HashMap<String, String>,
     groups: Vec<Group>,
     download: bool,
+    rounds: u32,
     cfst_progress: [usize; 2],
     xray_progress: Option<[usize; 2]>,
-    appended_xray: bool,
 }
 
 pub fn read(root: &Path, id: &str) -> Result<Detail> {
     let record = load(root, id)?;
+    let rounds = match record.kind {
+        Kind::Xray => xray::Options::parse(&record.settings)
+            .map(|o| o.rounds)
+            .unwrap_or(xray::DEFAULT_ROUNDS),
+        Kind::Cfst => xray::DEFAULT_ROUNDS,
+    };
     Ok(Detail {
+        kind: record.kind,
         status: record.status.in_history(),
-        appended_xray: record.appended_xray,
         groups: record.groups(),
         download: record
             .settings
             .get("download")
             .is_some_and(|value| value == "yes"),
+        rounds,
         cfst_progress: [
             record.scans.iter().map(Scan::done_end).sum(),
             record.scans.iter().map(|scan| scan.items.len()).sum(),
         ],
-        xray_progress: record
-            .retests
-            .as_ref()
-            .filter(|_| !record.nodes.is_empty())
-            .map(|tests| {
-                [
-                    tests
-                        .iter()
-                        .flatten()
-                        .filter(|test| test.row.is_some())
-                        .count(),
-                    tests.iter().map(Vec::len).sum(),
-                ]
-            }),
+        xray_progress: (record.kind == Kind::Xray).then(|| {
+            [
+                record
+                    .retests
+                    .iter()
+                    .flatten()
+                    .filter(|test| !test.pending())
+                    .count(),
+                record.retests.iter().map(Vec::len).sum(),
+            ]
+        }),
+        settings: record.settings,
     })
+}
+
+pub fn delete_xray_result(
+    root: &Path,
+    id: &str,
+    node: usize,
+    endpoint: &Endpoint,
+) -> Result<Vec<Group>> {
+    let _lock = lock(root)?;
+    let mut record = load(root, id)?;
+    if record.kind != Kind::Xray || record.status != Status::Completed {
+        return Err("只能删除已完成的 Xray 结果".into());
+    }
+    let tests = node
+        .checked_sub(1)
+        .and_then(|index| record.retests.get_mut(index))
+        .ok_or("测速历史缺少该节点")?;
+    let index = tests
+        .iter()
+        .position(|test| &test.endpoint == endpoint)
+        .ok_or("测速历史缺少该结果")?;
+    tests.remove(index);
+    save(root, id, &record, None).map_err(WriteError)?;
+    Ok(record.groups())
 }
 
 pub fn delete(root: &Path, id: &str) -> Result<()> {
@@ -468,4 +603,67 @@ pub fn delete(root: &Path, id: &str) -> Result<()> {
     }
     fs::remove_file(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deletes_only_the_selected_xray_result_and_keeps_empty_history() {
+        let dir = PrivateDir::new(std::env::temp_dir().join(Uuid::new_v4().to_string())).unwrap();
+        let root = dir.path();
+        let id = new_id();
+        let endpoint = Endpoint::try_from("edge.example:443".to_owned()).unwrap();
+        let node = |name: &str| NodeRef {
+            default_port: 443,
+            fingerprint: name.into(),
+            name: Some(name.into()),
+        };
+        let test = || Retest {
+            endpoint: endpoint.clone(),
+            row: Some(Row {
+                endpoint: endpoint.clone(),
+                sent: 4,
+                received: 0,
+                loss: 1.0,
+                latency: None,
+                latency_min: None,
+                latency_max: None,
+                speed: None,
+                colo: None,
+                notes: Vec::new(),
+            }),
+            notes: Vec::new(),
+            rerun: false,
+        };
+        let mut record = Record::new_xray(
+            HashMap::new(),
+            vec![node("first"), node("second")],
+            vec![vec![test()], vec![test()]],
+        );
+        record.status = Status::Paused;
+        save(root, &id, &record, None).unwrap();
+        assert!(delete_xray_result(root, &id, 1, &endpoint).is_err());
+        assert_eq!(load(root, &id).unwrap().retests[0].len(), 1);
+
+        record.status = Status::Completed;
+        save(root, &id, &record, None).unwrap();
+        let row_lock = lock_xray_row(root).unwrap();
+        assert!(delete_xray_result(root, &id, 1, &endpoint).is_err());
+        drop(row_lock);
+
+        let groups = delete_xray_result(root, &id, 1, &endpoint).unwrap();
+        assert!(groups[0].xray.is_empty());
+        assert_eq!(groups[1].node, Some(2));
+        assert_eq!(groups[1].xray[0].endpoint, endpoint);
+        assert_eq!(read(root, &id).unwrap().xray_progress, Some([1, 1]));
+        assert!(delete_xray_result(root, &id, 1, &endpoint).is_err());
+
+        delete_xray_result(root, &id, 2, &endpoint).unwrap();
+        let detail = read(root, &id).unwrap();
+        assert_eq!(detail.status, Status::Completed);
+        assert_eq!(detail.xray_progress, Some([0, 0]));
+        assert!(detail.groups.iter().all(|group| group.xray.is_empty()));
+    }
 }

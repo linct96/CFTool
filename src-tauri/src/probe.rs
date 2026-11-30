@@ -1,8 +1,9 @@
 use crate::{
-    candidates,
-    history::{self, Batch, NodeRef, Record, Retest, Scan, Status},
+    candidates::{self, TargetHost},
+    favorites::{FavoriteEntry, FavoriteXray},
+    history::{self, Batch, Kind, NodeRef, Record, Retest, Scan, Status},
     process::{Control, PrivateDir, Result, Running, command},
-    xray,
+    xray::{self, Endpoint},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,58 +15,25 @@ use std::{
     process::Stdio,
     str::FromStr,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use url::Url;
 use uuid::Uuid;
 
+pub const MAX_XRAY_TESTS: usize = 2048;
+
 #[derive(Deserialize)]
 pub struct Request {
     ips: String,
-    nodes: String,
+    #[serde(rename = "candidateLimit")]
+    candidate_limit: usize,
+    ports: candidates::CfstPorts,
     settings: HashMap<String, String>,
 }
 
-impl Request {
-    pub fn has_nodes(&self) -> bool {
-        !self.nodes.trim().is_empty()
-    }
-}
-
-#[derive(Clone)]
-pub struct AppendSource {
-    pub history_id: String,
-    inherited_port: Option<u16>,
-}
-
-#[derive(Deserialize)]
-pub struct SingleRequest {
-    endpoint: SocketAddr,
-    pub test: SingleTest,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum SingleTest {
-    Cfst { settings: HashMap<String, String> },
-    Xray { node: String },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RetestKind {
-    Cfst,
-    Xray,
-}
-
-#[derive(Serialize)]
-pub struct SingleResult {
-    pub row: Option<Row>,
-}
-
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct Row {
-    pub endpoint: SocketAddr,
+pub struct Row<E = SocketAddr> {
+    pub endpoint: E,
     pub sent: u32,
     pub received: u32,
     pub loss: f64,
@@ -77,30 +45,53 @@ pub struct Row {
     pub notes: Vec<String>,
 }
 
+impl From<Row> for Row<Endpoint> {
+    fn from(row: Row) -> Self {
+        Self {
+            endpoint: row.endpoint.into(),
+            sent: row.sent,
+            received: row.received,
+            loss: row.loss,
+            latency: row.latency,
+            latency_min: row.latency_min,
+            latency_max: row.latency_max,
+            speed: row.speed,
+            colo: row.colo,
+            notes: row.notes,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Group {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_fingerprint: Option<String>,
     pub node: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
     pub cfst: Vec<Row>,
-    pub xray: Vec<Row>,
+    pub xray: Vec<Row<Endpoint>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct CandidateItem {
-    pub endpoint: SocketAddr,
+pub struct CandidateItem<E = SocketAddr> {
+    pub endpoint: E,
     pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CandidateGroup {
     pub node: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
     pub default_port: u16,
-    pub items: Vec<CandidateItem>,
+    pub items: Vec<CandidateItem<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct XrayNodeTargets {
     pub node: usize,
-    pub endpoints: Vec<SocketAddr>,
+    pub endpoints: Vec<Endpoint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -120,6 +111,7 @@ pub enum Stage {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Event {
+    Accepted,
     Stage {
         stage: Stage,
         progress: Option<[usize; 2]>,
@@ -145,10 +137,11 @@ pub enum Event {
     },
     XrayTargets {
         targets: Vec<XrayNodeTargets>,
+        rounds: u32,
     },
     XrayUpdate {
         node: usize,
-        row: Row,
+        row: Row<Endpoint>,
     },
 }
 
@@ -160,7 +153,6 @@ fn stage(stage: Stage) -> Event {
 }
 
 struct Options {
-    port: Option<u16>,
     threads: usize,
     args: Vec<String>,
     download: bool,
@@ -174,15 +166,11 @@ impl Options {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
         };
-        let port = get("tp")
-            .map(|s| number("tp", Some(s), 443, 1, u16::MAX))
-            .transpose()?;
         let low = number("tll", get("tll"), 0, 0, 300000)?;
         let httping = get("mode") == Some("http");
         let download = get("download") == Some("yes");
         let mut args = vec!["-p".into(), "0".into()];
         let threads = number("n", get("n"), 200, 1, 1000)?;
-        add(&mut args, "n", threads);
         add(&mut args, "t", number("t", get("t"), 4, 1, 100)?);
         add(&mut args, "tll", low);
         add(&mut args, "tl", number("tl", get("tl"), 9999, low, 300000)?);
@@ -235,7 +223,6 @@ impl Options {
             add(&mut args, "url", url);
         }
         Ok(Self {
-            port,
             threads,
             args,
             download,
@@ -245,14 +232,12 @@ impl Options {
     fn snapshot(&self) -> HashMap<String, String> {
         let mut settings = HashMap::from([
             ("mode".into(), "tcp".into()),
+            ("n".into(), self.threads.to_string()),
             (
                 "download".into(),
                 if self.download { "yes" } else { "no" }.into(),
             ),
         ]);
-        if let Some(port) = self.port {
-            settings.insert("tp".into(), port.to_string());
-        }
         let mut args = self.args[2..].iter(); // -p 0 only changes console output.
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -293,7 +278,7 @@ fn number<T: FromStr + PartialOrd + Display>(
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::{route_warning, subscription_route_warning};
+use linux::{route_warning, unresolved_route_warning};
 
 fn tunnel_interface(interface: &str) -> bool {
     ["utun", "tun", "tap", "ppp", "ipsec"]
@@ -385,13 +370,13 @@ fn subscription_tunnel(routes: &str) -> Option<&str> {
 }
 
 #[cfg(target_os = "macos")]
-fn subscription_route_warning(control: &Control) -> Result<Option<String>> {
+fn unresolved_route_warning(control: &Control) -> Result<Option<String>> {
     Ok(
         match network_output("/usr/sbin/netstat", &["-rn"], control)? {
             Some(routes) => subscription_tunnel(&routes).map(|interface| {
-                format!("系统存在经过 {interface} 的 TUN/VPN 路由，订阅中的候选 IP 可能经过隧道。")
+                format!("系统存在经过 {interface} 的 TUN/VPN 路由，待解析的入口可能经过隧道。")
             }),
-            None => Some("无法确认订阅候选 IP 是否会经过 TUN/VPN。".into()),
+            None => Some("无法确认待解析的入口是否会经过 TUN/VPN。".into()),
         },
     )
 }
@@ -488,11 +473,14 @@ pub fn finite(raw: &str) -> Result<f64> {
     Ok(value)
 }
 
-pub fn sort_cfst(rows: &mut [Row]) {
+pub fn sort_cfst(rows: &mut [Row], download: bool) {
     rows.sort_by(|a, b| {
-        b.speed
-            .partial_cmp(&a.speed)
-            .unwrap()
+        let by_speed = if download {
+            b.speed.partial_cmp(&a.speed).unwrap()
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        by_speed
             .then_with(|| a.latency.partial_cmp(&b.latency).unwrap())
             .then_with(|| {
                 a.endpoint
@@ -510,21 +498,23 @@ fn scan(
     path: &Path,
     options: &Options,
     port: u16,
-    ips: impl IntoIterator<Item = IpAddr>,
+    ips: impl ExactSizeIterator<Item = IpAddr>,
     control: &Control,
 ) -> Result<()> {
+    // The engine silently falls back to 443 for out-of-range ports.
+    if !(1..u16::MAX).contains(&port) {
+        return Err(format!("CFST 不支持测速端口 {port}").into());
+    }
+    let threads = options.threads.min(ips.len());
     let source = work.join("ips.txt");
-    let text = ips
-        .into_iter()
-        .map(|ip| format!("{ip}\n"))
-        .collect::<String>();
+    let text = ips.map(|ip| format!("{ip}\n")).collect::<String>();
     fs::write(&source, text)?;
     let status = Running::start(
         command(cfst)
             .current_dir(work)
             .args(["-f"])
             .arg(source)
-            .args(["-tp", &port.to_string(), "-o"])
+            .args(["-n", &threads.to_string(), "-tp", &port.to_string(), "-o"])
             .arg(path)
             .args(&options.args),
         control,
@@ -541,98 +531,93 @@ fn scan(
     Ok(())
 }
 
-pub fn retest_one(
-    request: SingleRequest,
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RowEvent {
+    Accepted,
+    Progress { message: String },
+    RouteWarning { message: String },
+}
+
+fn retest_xray_one<E: Clone + Into<Endpoint> + Display + Send + Sync>(
+    endpoint: E,
+    link: &str,
+    options: &xray::Options,
     engine: &Path,
+    work: &Path,
     control: &Control,
-    progress: impl Fn(String) + Sync,
-) -> Result<SingleResult> {
-    let endpoint = request.endpoint;
-    if endpoint.port() == 0 {
-        return Err("复测端口无效".into());
-    }
-    progress("正在检查候选 IP 的路由…".into());
-    if let Some(warning) = route_warning(&BTreeSet::from([endpoint.ip()]), control)? {
-        control.confirm(|| progress(warning))?;
-    }
-    let work = PrivateDir::new(std::env::temp_dir().join(format!("cftool-{}", Uuid::new_v4())))?;
-    let row = match request.test {
-        SingleTest::Cfst { settings } => {
-            let options = Options::parse(&settings)?;
-            let path = work.path().join("cfst.csv");
-            progress(format!("CFST 重测 {endpoint}…"));
-            scan(
-                engine,
-                work.path(),
-                &path,
-                &options,
-                endpoint.port(),
-                BTreeSet::from([endpoint.ip()]),
-                control,
-            )?;
-            parse_cfst(
-                &fs::read_to_string(path)?,
-                endpoint.port(),
-                options.download,
-            )?
-            .into_iter()
-            .find(|row| row.endpoint == endpoint)
-        }
-        SingleTest::Xray { node } => {
-            let node = xray::Node::parse(&node)
-                .ok_or("VLESS 节点无效或不受支持（仅 VLESS + WS + TLS）")?;
-            let rows = xray::retest(
-                engine,
-                work.path(),
-                &[(&node, &[endpoint])],
-                control,
-                progress,
-                |_, _| Ok(()),
-            )?;
-            Some(
-                rows.into_iter()
-                    .flatten()
-                    .next()
-                    .ok_or("Xray 未返回复测结果")?,
-            )
-        }
-    };
-    Ok(SingleResult { row })
+    progress: impl Fn(RowEvent) + Sync,
+) -> Result<Row<E>> {
+    let node = xray::Node::parse(link).ok_or("VLESS 节点无效或不受支持（仅 VLESS + WS + TLS）")?;
+    xray::retest(
+        engine,
+        work,
+        &[(&node, &[endpoint])],
+        options,
+        control,
+        |message| progress(RowEvent::Progress { message }),
+        |_, _| Ok(()),
+    )?
+    .into_iter()
+    .flatten()
+    .next()
+    .ok_or_else(|| "Xray 未返回复测结果".into())
+}
+
+fn active_node_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| (index, line.trim()))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+}
+
+fn parse_node_entries(text: &str) -> Result<Vec<(String, xray::Node)>> {
+    let parsed = active_node_lines(text)
+        .map(|(index, link)| {
+            xray::Node::parse(link)
+                .map(|node| (link.to_owned(), node))
+                .ok_or_else(|| {
+                    format!(
+                        "VLESS 第 {} 行无效或不受支持（仅 VLESS + WS + TLS）",
+                        index + 1
+                    )
+                })
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut seen = BTreeSet::new();
+    Ok(parsed
+        .into_iter()
+        .filter(|(_, node)| seen.insert(node.fingerprint()))
+        .collect())
 }
 
 fn parse_nodes(text: &str, engine: &Path) -> Result<Vec<xray::Node>> {
-    let nodes = text
-        .lines()
-        .enumerate()
-        .map(|(index, line)| (index, line.trim()))
-        .filter(|(_, line)| !line.is_empty())
-        .map(|(index, link)| {
-            xray::Node::parse(link).ok_or_else(|| {
-                format!(
-                    "VLESS 第 {} 行无效或不受支持（仅 VLESS + WS + TLS）",
-                    index + 1
-                )
-            })
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if !nodes.is_empty() && !engine.is_file() {
-        return Err("缺少 Xray，无法复测".into());
+    let nodes: Vec<_> = parse_node_entries(text)?
+        .into_iter()
+        .map(|(_, node)| node)
+        .collect();
+    if nodes.is_empty() {
+        return Err("请填写有效的 VLESS 节点".into());
+    }
+    if !engine.is_file() {
+        return Err("缺少 Xray，无法测速".into());
     }
     Ok(nodes)
 }
 
 fn confirm_network(
     ips: &BTreeSet<IpAddr>,
-    has_subscriptions: bool,
+    has_unresolved_targets: bool,
     control: &Control,
     emit: &impl Fn(Event),
 ) -> Result<()> {
     control.check()?;
-    if ips.is_empty() && !has_subscriptions {
+    if ips.is_empty() && !has_unresolved_targets {
         return Ok(());
     }
     emit(stage(Stage::CheckingNetwork));
-    let route = if has_subscriptions && let Some(warning) = subscription_route_warning(control)? {
+    let route = if has_unresolved_targets && let Some(warning) = unresolved_route_warning(control)?
+    {
         Some(warning)
     } else {
         route_warning(ips, control)?
@@ -661,100 +646,58 @@ pub struct Report {
 
 pub fn run(
     request: Request,
-    engines: impl FnOnce() -> (PathBuf, PathBuf),
+    cfst: impl FnOnce() -> PathBuf,
     root: &Path,
     control: &Control,
     emit: impl Fn(Event) + Sync,
-) -> Result<(Report, Option<AppendSource>)> {
-    let input = candidates::parse(&request.ips)?;
+) -> Result<Report> {
+    if !(1..=1024).contains(&request.candidate_limit) {
+        return Err("每轮候选 IP 上限必须在 1–1024 之间".into());
+    }
+    request.ports.validate()?;
     let options = Options::parse(&request.settings)?;
-    confirm_network(
-        &input.ips.iter().map(|candidate| candidate.ip).collect(),
-        input.has_subscriptions(),
-        control,
-        &emit,
-    )?;
+    let default_port = request.ports.group_port();
+    let input = candidates::parse(&request.ips)?.prepare(request.ports, request.candidate_limit);
+    confirm_network(&input.ips(), input.has_subscriptions(), control, &emit)?;
     control.check()?;
     let _lock = history::lock(root)?;
     let id = history::new_id();
     emit(stage(Stage::PreparingTask));
     control.check()?;
-    let (cfst, xray) = engines();
-    let nodes = parse_nodes(&request.nodes, &xray)?;
+    let cfst = cfst();
     let ips = input.resolve(|line, url| {
         control.check()?;
         emit(Event::Subscription { line });
         candidates::fetch(url, control)
     })?;
-    let nodes_ref = node_refs(&nodes, |node| options.port.unwrap_or(node.port));
-    let defaults: BTreeSet<_> = if nodes_ref.is_empty() {
-        BTreeSet::from([options.port.unwrap_or(443)])
-    } else {
-        nodes_ref.iter().map(|node| node.default_port).collect()
-    };
-    let mut scans = Vec::new();
-    for default_port in defaults {
-        let mut grouped = BTreeMap::<u16, BTreeMap<IpAddr, BTreeSet<String>>>::new();
-        for candidate in &ips {
-            let notes = grouped
-                .entry(candidate.port.unwrap_or(default_port))
-                .or_default()
-                .entry(candidate.ip)
-                .or_default();
-            if !candidate.note.is_empty() {
-                notes.insert(candidate.note.clone());
-            }
-        }
-        for (port, items) in grouped {
-            scans.push(Scan {
-                default_port,
-                port,
-                items: items
-                    .into_iter()
-                    .map(|(ip, notes)| CandidateItem {
-                        endpoint: SocketAddr::new(ip, port),
-                        notes: notes.into_iter().collect(),
-                    })
-                    .collect(),
-                batches: Vec::new(),
-                next_size: options.threads,
+    let mut grouped = BTreeMap::<u16, Vec<CandidateItem>>::new();
+    for (endpoint, notes) in ips {
+        grouped
+            .entry(endpoint.port())
+            .or_default()
+            .push(CandidateItem {
+                endpoint,
+                notes: notes.into_iter().collect(),
             });
-        }
     }
-    let inherited_port = (nodes.is_empty()
-        && options.port.is_none()
-        && ips.iter().any(|candidate| candidate.port.is_none()))
-    .then_some(443);
-    let mut record = Record::new(options.snapshot(), inherited_port, scans, nodes_ref);
-    let runner = Runner {
+    let scans = grouped
+        .into_iter()
+        .map(|(port, items)| Scan {
+            default_port,
+            port,
+            items,
+            batches: Vec::new(),
+        })
+        .collect();
+    let mut record = Record::new_cfst(options.snapshot(), scans);
+    let groups = Runner {
         root,
-        xray: &xray,
+        xray: None,
         control,
         emit,
-    };
-    let results = runner.execute(&id, &mut record, Some(&cfst), index_nodes(nodes))?;
-    let source = (record.nodes.is_empty() && results.iter().any(|group| !group.cfst.is_empty()))
-        .then_some(AppendSource {
-            history_id: id.clone(),
-            inherited_port,
-        });
-    Ok((
-        Report {
-            id,
-            groups: results,
-        },
-        source,
-    ))
-}
-
-fn node_refs(nodes: &[xray::Node], default_port: impl Fn(&xray::Node) -> u16) -> Vec<NodeRef> {
-    nodes
-        .iter()
-        .map(|node| NodeRef {
-            default_port: default_port(node),
-            fingerprint: node.fingerprint(),
-        })
-        .collect()
+    }
+    .execute(&id, &mut record, Some(&cfst), HashMap::new())?;
+    Ok(Report { id, groups })
 }
 
 fn index_nodes(nodes: impl IntoIterator<Item = xray::Node>) -> HashMap<String, xray::Node> {
@@ -765,10 +708,7 @@ fn index_nodes(nodes: impl IntoIterator<Item = xray::Node>) -> HashMap<String, x
 }
 
 fn local_nodes(text: &str) -> HashMap<String, xray::Node> {
-    index_nodes(
-        text.lines()
-            .filter_map(|link| xray::Node::parse(link.trim())),
-    )
+    index_nodes(active_node_lines(text).filter_map(|(_, link)| xray::Node::parse(link)))
 }
 
 fn history_node<'a>(
@@ -778,57 +718,189 @@ fn history_node<'a>(
 ) -> Result<&'a xray::Node> {
     nodes.get(&reference.fingerprint).ok_or_else(|| {
         format!(
-            "历史节点 #{} 已缺失或配置已变更，请在候选 IP 中恢复原 VLESS 节点后重试",
+            "历史节点 #{} 已缺失或配置已变更，请在输入源中恢复原 VLESS 节点后重试",
             idx + 1
         )
         .into()
     })
 }
 
-pub fn append_xray(
-    source: &AppendSource,
+pub fn run_xray(
+    targets: &str,
     node_text: &str,
+    settings: &HashMap<String, String>,
     engine: &Path,
     root: &Path,
     control: &Control,
     emit: impl Fn(Event) + Sync,
-) -> Result<Vec<Group>> {
-    let _lock = history::lock(root)?;
+) -> Result<Report> {
+    let input = candidates::parse_xray_targets(targets)?;
     let nodes = parse_nodes(node_text, engine)?;
-    if nodes.is_empty() {
-        return Err("请填写 VLESS 节点".into());
+    let xray_options = xray::Options::parse(settings)?;
+    confirm_network(&input.ips(), input.has_unresolved(), control, &emit)?;
+    let hosts = input.resolve(|line, url| {
+        control.check()?;
+        emit(Event::Subscription { line });
+        candidates::fetch(url, control)
+    })?;
+    if nodes.len().saturating_mul(hosts.len()) > MAX_XRAY_TESTS {
+        return Err(format!("目标和节点的测速组合不能超过 {MAX_XRAY_TESTS} 个").into());
     }
-    if let Some(port) = source.inherited_port
-        && let Some((index, node)) = nodes.iter().enumerate().find(|(_, node)| node.port != port)
-    {
-        return Err(format!(
-            "VLESS 第 {} 个节点的入口端口为 {}，原 CFST 默认端口为 {port}，请重新测速",
-            index + 1,
-            node.port
-        )
-        .into());
+    let note_bytes: usize = hosts.values().flatten().map(|note| note.len()).sum();
+    if note_bytes.saturating_mul(nodes.len()) > 1024 * 1024 {
+        return Err("目标与节点组合的备注过长，请缩短备注或减少节点".into());
     }
-    control.check()?;
-    let mut record = history::load(root, &source.history_id)
-        .map_err(|_| "原 CFST 历史已删除或无法读取，请重新测速")?;
-    if record.status != Status::Completed
-        || !record.nodes.is_empty()
-        || !record.groups().iter().any(|group| !group.cfst.is_empty())
-    {
-        return Err("只能追加有结果且已完成的纯 CFST 测速".into());
-    }
-    let default = record.scans[0].default_port;
-    record.nodes = node_refs(&nodes, |_| default);
-    record.appended_xray = true;
-    prepare_xray(&mut record);
-    confirm_pending_routes(&record, control, &emit)?;
-    Runner {
+    let node_refs = nodes
+        .iter()
+        .map(|node| NodeRef {
+            default_port: node.port,
+            fingerprint: node.fingerprint(),
+            name: node.name.clone(),
+        })
+        .collect();
+    let retests = nodes
+        .iter()
+        .map(|node| {
+            let mut merged = BTreeMap::<Endpoint, BTreeSet<String>>::new();
+            for ((host, port), notes) in &hosts {
+                let endpoint = match host {
+                    TargetHost::Ip(ip) => {
+                        Endpoint::Ip(SocketAddr::new(*ip, port.unwrap_or(node.port)))
+                    }
+                    TargetHost::Domain(domain) => Endpoint::Domain {
+                        host: domain.clone(),
+                        port: port.unwrap_or(node.port),
+                    },
+                };
+                merged
+                    .entry(endpoint)
+                    .or_default()
+                    .extend(notes.iter().cloned());
+            }
+            merged
+                .into_iter()
+                .map(|(endpoint, notes)| Retest {
+                    endpoint,
+                    row: None,
+                    notes: notes.into_iter().collect(),
+                    rerun: false,
+                })
+                .collect()
+        })
+        .collect();
+    let mut record = Record::new_xray(xray_options.snapshot(), node_refs, retests);
+    let _lock = history::lock(root)?;
+    let id = history::new_id();
+    let groups = Runner {
         root,
-        xray: engine,
+        xray: Some(engine),
         control,
         emit,
     }
-    .execute(&source.history_id, &mut record, None, index_nodes(nodes))
+    .execute(&id, &mut record, None, index_nodes(nodes))?;
+    Ok(Report { id, groups })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rerun_xray(
+    id: &str,
+    endpoints: &BTreeSet<Endpoint>,
+    node_text: &str,
+    settings: &HashMap<String, String>,
+    engine: &Path,
+    root: &Path,
+    control: &Control,
+    emit: impl Fn(Event) + Sync,
+) -> Result<Report> {
+    if endpoints.is_empty() {
+        return Err("请勾选要重测的入口".into());
+    }
+    let _lock = history::lock(root)?;
+    control.check()?;
+    let mut record = history::load(root, id).map_err(|_| "原测速历史已删除或无法读取")?;
+    if record.kind != Kind::Xray || record.status != Status::Completed {
+        return Err("只能重测已完成的 Xray 记录".into());
+    }
+    let known: BTreeSet<Endpoint> = record
+        .retests
+        .iter()
+        .flatten()
+        .map(|test| test.endpoint.clone())
+        .collect();
+    if !endpoints.is_subset(&known) {
+        return Err("勾选的入口不在本轮 Xray 结果中".into());
+    }
+    let nodes = parse_nodes(node_text, engine)?;
+    let xray_options = xray::Options::parse(settings)?;
+
+    let mut notes_by_endpoint = HashMap::<Endpoint, Vec<String>>::new();
+    for test in record.retests.iter().flatten() {
+        if !test.notes.is_empty() {
+            notes_by_endpoint
+                .entry(test.endpoint.clone())
+                .or_insert_with(|| test.notes.clone());
+        }
+    }
+
+    let mut node_indices: HashMap<String, usize> = record
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.fingerprint.clone(), idx))
+        .collect();
+    for node in &nodes {
+        let fingerprint = node.fingerprint();
+        let idx = *node_indices.entry(fingerprint.clone()).or_insert_with(|| {
+            let idx = record.nodes.len();
+            record.nodes.push(NodeRef {
+                default_port: node.port,
+                fingerprint,
+                name: node.name.clone(),
+            });
+            record.retests.push(Vec::new());
+            idx
+        });
+        if node.name.is_some() {
+            record.nodes[idx].name.clone_from(&node.name);
+        }
+        let tests = &mut record.retests[idx];
+        let mut missing = endpoints.clone();
+        for test in tests.iter_mut() {
+            if missing.remove(&test.endpoint) {
+                test.rerun = true;
+            }
+        }
+        tests.extend(missing.into_iter().map(|endpoint| {
+            Retest {
+                notes: notes_by_endpoint
+                    .get(&endpoint)
+                    .cloned()
+                    .unwrap_or_default(),
+                endpoint,
+                row: None,
+                rerun: false,
+            }
+        }));
+    }
+
+    let total_tests: usize = record.retests.iter().map(Vec::len).sum();
+    if total_tests > MAX_XRAY_TESTS {
+        return Err(format!("目标和节点的测速组合不能超过 {MAX_XRAY_TESTS} 个").into());
+    }
+
+    record.settings = xray_options.snapshot();
+    confirm_pending_routes(&record, control, &emit)?;
+    let groups = Runner {
+        root,
+        xray: Some(engine),
+        control,
+        emit,
+    }
+    .execute(id, &mut record, None, index_nodes(nodes))?;
+    Ok(Report {
+        id: id.into(),
+        groups,
+    })
 }
 
 pub fn resume(
@@ -848,117 +920,218 @@ pub fn resume(
         return Err("只有未完成的测速才能继续".into());
     }
     confirm_pending_routes(&record, control, &emit)?;
-    Runner {
-        root,
-        xray: engines.1,
-        control,
-        emit,
+    match record.kind {
+        Kind::Cfst => Runner {
+            root,
+            xray: None,
+            control,
+            emit,
+        }
+        .execute(id, &mut record, Some(engines.0), HashMap::new()),
+        Kind::Xray => Runner {
+            root,
+            xray: Some(engines.1),
+            control,
+            emit,
+        }
+        .execute(id, &mut record, None, local_nodes(node_text)),
     }
-    .execute(id, &mut record, Some(engines.0), local_nodes(node_text))
 }
 
-pub fn retest_history(
+#[derive(Serialize)]
+pub struct CfstRowReport {
+    pub groups: Option<Vec<Group>>,
+}
+
+pub fn retest_cfst_history(
     root: &Path,
     id: &str,
     endpoint: SocketAddr,
-    node: Option<usize>,
-    kind: RetestKind,
-    node_text: &str,
-) -> Result<SingleRequest> {
-    let record = history::load(root, id)?;
-    if record.status != Status::Completed
-        || !record.groups().iter().any(|group| {
-            group.node == node && group.cfst.iter().any(|row| row.endpoint == endpoint)
-        })
-    {
-        return Err("只能重测已完成的历史结果".into());
+    download: bool,
+    cfst: &Path,
+    control: &Control,
+    progress: impl Fn(RowEvent) + Sync,
+) -> Result<CfstRowReport> {
+    let _lock = history::lock(root)?;
+    let mut record = history::load(root, id)?;
+    if record.kind != Kind::Cfst || record.status != Status::Completed {
+        return Err("只能重测已完成的 CFST 历史结果".into());
     }
-    let test = if matches!(kind, RetestKind::Xray) {
-        let index = node
-            .and_then(|node| node.checked_sub(1))
-            .ok_or("历史记录缺少节点")?;
-        let reference = record.nodes.get(index).ok_or("历史记录缺少节点")?;
-        let link = node_text
-            .lines()
-            .map(str::trim)
-            .find(|link| {
-                xray::Node::parse(link)
-                    .is_some_and(|node| node.fingerprint() == reference.fingerprint)
-            })
-            .ok_or_else(|| {
-                format!(
-                    "历史节点 #{} 已缺失或配置已变更，请恢复原 VLESS 节点后重试",
-                    index + 1
-                )
-            })?;
-        SingleTest::Xray { node: link.into() }
-    } else {
-        SingleTest::Cfst {
-            settings: record.settings,
+    let saved = record
+        .scans
+        .iter_mut()
+        .flat_map(|scan| &mut scan.batches)
+        .filter_map(|batch| batch.rows.as_mut())
+        .flatten()
+        .find(|row| row.endpoint == endpoint)
+        .ok_or("测速历史缺少该入口")?;
+    let mut settings = record.settings.clone();
+    settings.insert(
+        "download".into(),
+        if download { "yes" } else { "no" }.into(),
+    );
+    let options = Options::parse(&settings)?;
+    confirm_network(&BTreeSet::from([endpoint.ip()]), false, control, &|event| {
+        if let Event::RouteWarning { message } = event {
+            progress(RowEvent::RouteWarning { message });
         }
+    })?;
+    progress(RowEvent::Progress {
+        message: if download {
+            "正在重测下载…"
+        } else {
+            "正在重测延迟…"
+        }
+        .into(),
+    });
+    let work = PrivateDir::new(std::env::temp_dir().join(format!("cftool-{}", Uuid::new_v4())))?;
+    let path = work.path().join("cfst.csv");
+    scan(
+        cfst,
+        work.path(),
+        &path,
+        &options,
+        endpoint.port(),
+        std::iter::once(endpoint.ip()),
+        control,
+    )?;
+    let mut rows = parse_cfst(
+        &fs::read_to_string(path)?,
+        endpoint.port(),
+        options.download,
+    )?;
+    control.check()?;
+    let row = match rows.as_mut_slice() {
+        [] => return Ok(CfstRowReport { groups: None }),
+        [row] if row.endpoint == endpoint => row,
+        _ => return Err("CFST 返回未知或重复的入口".into()),
     };
-    Ok(SingleRequest { endpoint, test })
+    if download {
+        let Some(speed) = row.speed.filter(|&speed| speed > 0.0) else {
+            return Ok(CfstRowReport { groups: None });
+        };
+        saved.speed = Some(speed);
+    } else {
+        row.speed = saved.speed;
+        if row.colo.is_none() {
+            row.colo.clone_from(&saved.colo);
+        }
+        row.notes.clone_from(&saved.notes);
+        *saved = row.clone();
+    }
+    history::save(root, id, &record, Some((control, true)))?;
+    Ok(CfstRowReport {
+        groups: Some(record.groups()),
+    })
+}
+
+pub struct HistoryXrayRetest<'a> {
+    pub id: &'a str,
+    pub endpoint: Endpoint,
+    pub node: usize,
+    pub nodes: &'a str,
+    pub settings: &'a HashMap<String, String>,
+}
+
+pub fn retest_xray_history(
+    root: &Path,
+    request: HistoryXrayRetest<'_>,
+    engine: &Path,
+    control: &Control,
+    progress: impl Fn(RowEvent) + Sync,
+) -> Result<Row<Endpoint>> {
+    let _lock = history::lock_xray_row(root)?;
+    let record = history::load(root, request.id)?;
+    if record.kind != Kind::Xray || record.status != Status::Completed {
+        return Err("只能重测已完成的 Xray 历史结果".into());
+    }
+    let node_index = request
+        .node
+        .checked_sub(1)
+        .filter(|&idx| idx < record.nodes.len())
+        .ok_or("历史记录缺少节点")?;
+    let reference = &record.nodes[node_index];
+    let test_idx = record.retests[node_index]
+        .iter()
+        .position(|test| test.endpoint == request.endpoint)
+        .ok_or("测速历史缺少该入口")?;
+    let link = active_node_lines(request.nodes)
+        .map(|(_, line)| line)
+        .find(|link| {
+            xray::Node::parse(link)
+                .is_some_and(|parsed| parsed.fingerprint() == reference.fingerprint)
+        })
+        .ok_or_else(|| {
+            format!(
+                "历史节点 #{} 已缺失或配置已变更，请在输入源中恢复原 VLESS 节点后重试",
+                node_index + 1
+            )
+        })?;
+    if !engine.is_file() {
+        return Err("缺少 Xray，无法复测".into());
+    }
+    let options = if request.settings.is_empty() {
+        xray::Options::parse(&record.settings)?
+    } else {
+        xray::Options::parse(request.settings)?
+    };
+    let (ips, has_unresolved) = match &request.endpoint {
+        Endpoint::Ip(addr) => (BTreeSet::from([addr.ip()]), false),
+        Endpoint::Domain { .. } => (BTreeSet::new(), true),
+    };
+    confirm_network(&ips, has_unresolved, control, &|event| {
+        if let Event::RouteWarning { message } = event {
+            progress(RowEvent::RouteWarning { message });
+        }
+    })?;
+    let work = PrivateDir::new(std::env::temp_dir().join(format!("cftool-{}", Uuid::new_v4())))?;
+    let mut row = retest_xray_one(
+        request.endpoint.clone(),
+        link,
+        &options,
+        engine,
+        work.path(),
+        control,
+        progress,
+    )?;
+    let _write = history::lock_xray_write(root, control)?;
+    // The test plan is locked, but other rows may have committed since this row started.
+    let mut record = history::load(root, request.id)?;
+    let test = &mut record.retests[node_index][test_idx];
+    row.notes.clone_from(&test.notes);
+    test.row = Some(row.clone());
+    test.rerun = false;
+    history::save(root, request.id, &record, Some((control, true)))?;
+    Ok(row)
 }
 
 fn confirm_pending_routes(record: &Record, control: &Control, emit: &impl Fn(Event)) -> Result<()> {
+    let mut has_domains = false;
     let mut ips: BTreeSet<_> = record
         .scans
         .iter()
         .flat_map(|scan| &scan.items[scan.done_end()..])
         .map(|item| item.endpoint.ip())
         .collect();
-    if let Some(tests) = &record.retests {
-        ips.extend(
-            tests
-                .iter()
-                .flatten()
-                .filter(|test| test.row.is_none())
-                .map(|test| test.endpoint.ip()),
-        );
-    } else if !record.nodes.is_empty() {
-        // Saved CFST rows can still become Xray targets after a resume.
-        ips.extend(
-            record
-                .scans_by_default()
-                .values()
-                .flat_map(|rows| rows.iter().take(xray::TOP))
-                .map(|row| row.endpoint.ip()),
-        );
+    for test in record
+        .retests
+        .iter()
+        .flatten()
+        .filter(|test| test.pending())
+    {
+        match test.endpoint {
+            Endpoint::Ip(endpoint) => {
+                ips.insert(endpoint.ip());
+            }
+            Endpoint::Domain { .. } => has_domains = true,
+        }
     }
-    confirm_network(&ips, false, control, emit)
-}
-
-fn prepare_xray(record: &mut Record) {
-    let scans = record.scans_by_default();
-    record.retests = Some(
-        record
-            .nodes
-            .iter()
-            .map(|node| {
-                scans[&node.default_port]
-                    .iter()
-                    .take(xray::TOP)
-                    .map(|row| Retest {
-                        endpoint: row.endpoint,
-                        row: None,
-                    })
-                    .collect()
-            })
-            .collect(),
-    );
-}
-
-fn batch_size(previous: usize, elapsed: Duration) -> usize {
-    const MAX_BATCH: usize = 16_384;
-    let desired = (previous as f64 * 10.0 / elapsed.as_secs_f64().max(0.001)).round() as usize;
-    desired
-        .clamp(previous.div_ceil(2), previous.saturating_mul(2))
-        .clamp(1, MAX_BATCH)
+    confirm_network(&ips, has_domains, control, emit)
 }
 
 struct Runner<'a, E> {
     root: &'a Path,
-    xray: &'a Path,
+    xray: Option<&'a Path>,
     control: &'a Control,
     emit: E,
 }
@@ -983,12 +1156,13 @@ impl<E: Fn(Event) + Sync> Runner<'_, E> {
         });
         if result.is_err() {
             let stopped = self.control.cancelled();
-            record.status = if stopped {
+            let mut checkpoint = history::load(self.root, id).map_err(history::WriteError)?;
+            checkpoint.status = if stopped {
                 Status::Paused
             } else {
                 Status::Failed
             };
-            history::save(self.root, id, record, None).map_err(history::WriteError)?;
+            history::save(self.root, id, &checkpoint, None).map_err(history::WriteError)?;
             (self.emit)(stage(if stopped {
                 Stage::Paused
             } else {
@@ -1005,30 +1179,31 @@ impl<E: Fn(Event) + Sync> Runner<'_, E> {
         cfst: Option<&Path>,
         nodes: &HashMap<String, xray::Node>,
     ) -> Result<()> {
+        match record.kind {
+            Kind::Cfst => self.run_cfst_tasks(id, record, cfst),
+            Kind::Xray => self.run_xray_tasks(id, record, nodes),
+        }
+    }
+
+    fn run_cfst_tasks(&self, id: &str, record: &mut Record, cfst: Option<&Path>) -> Result<()> {
         let emit = &self.emit;
         let options = Options::parse(&record.settings)?;
         let mut done: usize = record.scans.iter().map(Scan::done_end).sum();
         let total = record.scans.iter().map(|scan| scan.items.len()).sum();
-        if done < total {
-            emit(Event::Stage {
-                stage: Stage::Cfst,
-                progress: Some([done, total]),
-            });
-        } else if record.nodes.is_empty() {
-            emit(stage(Stage::SavingResults));
-        } else {
-            emit(stage(Stage::PreparingXray));
-        }
+        emit(Event::Stage {
+            stage: Stage::Cfst,
+            progress: Some([done, total]),
+        });
         emit(Event::Candidates {
             history_id: id.into(),
             groups: record.candidates(),
         });
         for scan in &record.scans {
-            let done = scan.done_end();
-            if done > 0 {
+            let scan_done = scan.done_end();
+            if scan_done > 0 {
                 emit(Event::CfstBatchDone {
                     default_port: scan.default_port,
-                    endpoints: scan.items[..done]
+                    endpoints: scan.items[..scan_done]
                         .iter()
                         .map(|item| item.endpoint)
                         .collect(),
@@ -1047,119 +1222,105 @@ impl<E: Fn(Event) + Sync> Runner<'_, E> {
         let work =
             PrivateDir::new(std::env::temp_dir().join(format!("cftool-{}", Uuid::new_v4())))?;
         for index in 0..record.scans.len() {
-            loop {
-                self.control.check()?;
-                let scan = &mut record.scans[index];
-                let start = scan.done_end();
-                if start == scan.items.len() {
-                    break;
-                }
-                let Some(cfst) = cfst else {
-                    return Err("原 CFST 批次尚未完成".into());
-                };
-                let (default_port, port) = (scan.default_port, scan.port);
-                let end = match scan.batches.last() {
-                    Some(batch) if batch.rows.is_none() => batch.end,
-                    _ => {
-                        let end = if options.download {
-                            scan.items.len()
-                        } else {
-                            start.saturating_add(scan.next_size).min(scan.items.len())
-                        };
-                        scan.batches.push(Batch { end, rows: None });
-                        history::save(self.root, id, record, None)?;
-                        end
-                    }
-                };
-                let items = &record.scans[index].items[start..end];
-                let endpoints: Vec<_> = items.iter().map(|item| item.endpoint).collect();
-                emit(Event::CfstBatchStart {
-                    default_port,
-                    endpoints: endpoints.clone(),
-                });
-                let path = work.path().join("cfst.csv");
-                if path.try_exists()? {
-                    fs::remove_file(&path)?;
-                }
-                let started = Instant::now();
-                self::scan(
-                    cfst,
-                    work.path(),
-                    &path,
-                    &options,
-                    port,
-                    endpoints.iter().map(SocketAddr::ip),
-                    self.control,
-                )?;
-                let elapsed = started.elapsed();
-                let mut rows = parse_cfst(&fs::read_to_string(&path)?, port, options.download)?;
-                let mut expected: BTreeMap<_, _> = items
-                    .iter()
-                    .map(|item| (item.endpoint, &item.notes))
-                    .collect();
-                for row in &mut rows {
-                    row.notes = expected
-                        .remove(&row.endpoint)
-                        .ok_or("CFST 返回未知或重复的入口")?
-                        .clone();
-                }
-                let scan = &mut record.scans[index];
-                scan.next_size = batch_size(end - start, elapsed);
-                scan.batches.last_mut().unwrap().rows = Some(rows.clone());
-                history::save(self.root, id, record, None)?;
-                emit(Event::CfstBatchDone {
-                    default_port,
-                    endpoints,
-                    rows,
-                });
-                done += end - start;
-                emit(Event::Stage {
-                    stage: Stage::Cfst,
-                    progress: Some([done, total]),
-                });
+            self.control.check()?;
+            let scan = &mut record.scans[index];
+            let start = scan.done_end();
+            let end = scan.items.len();
+            if start == end {
+                continue;
             }
-        }
-
-        if record.retests.is_none() {
-            if !record.nodes.is_empty() {
-                emit(stage(Stage::PreparingXray));
+            let Some(cfst) = cfst else {
+                return Err("原 CFST 批次尚未完成".into());
+            };
+            let (default_port, port) = (scan.default_port, scan.port);
+            if let Some(batch) = scan.batches.last_mut().filter(|batch| batch.rows.is_none()) {
+                batch.end = end;
+            } else {
+                scan.batches.push(Batch { end, rows: None });
             }
-            prepare_xray(record);
             history::save(self.root, id, record, None)?;
+
+            let items = &record.scans[index].items[start..end];
+            let endpoints: Vec<_> = items.iter().map(|item| item.endpoint).collect();
+            emit(Event::CfstBatchStart {
+                default_port,
+                endpoints: endpoints.clone(),
+            });
+            let path = work.path().join("cfst.csv");
+            if path.try_exists()? {
+                fs::remove_file(&path)?;
+            }
+            self::scan(
+                cfst,
+                work.path(),
+                &path,
+                &options,
+                port,
+                endpoints.iter().map(SocketAddr::ip),
+                self.control,
+            )?;
+            let mut rows = parse_cfst(&fs::read_to_string(&path)?, port, options.download)?;
+            let mut expected: BTreeMap<_, _> = items
+                .iter()
+                .map(|item| (item.endpoint, &item.notes))
+                .collect();
+            for row in &mut rows {
+                row.notes = expected
+                    .remove(&row.endpoint)
+                    .ok_or("CFST 返回未知或重复的入口")?
+                    .clone();
+            }
+            record.scans[index].batches.last_mut().unwrap().rows = Some(rows.clone());
+            history::save(self.root, id, record, Some((self.control, false)))?;
+            emit(Event::CfstBatchDone {
+                default_port,
+                endpoints,
+                rows,
+            });
+            done += end - start;
+            emit(Event::Stage {
+                stage: Stage::Cfst,
+                progress: Some([done, total]),
+            });
         }
-        self.run_retests(id, record, nodes, work.path())
+        Ok(())
     }
 
-    fn run_retests(
+    fn run_xray_tasks(
         &self,
         id: &str,
         record: &mut Record,
         nodes: &HashMap<String, xray::Node>,
-        work: &Path,
     ) -> Result<()> {
         let emit = &self.emit;
-        let tests = record.retests.as_ref().unwrap();
+        let options = xray::Options::parse(&record.settings)?;
+        emit(stage(Stage::PreparingXray));
+        emit(Event::Candidates {
+            history_id: id.into(),
+            groups: record.candidates(),
+        });
+        let tests = &record.retests;
         emit(Event::XrayTargets {
             targets: tests
                 .iter()
                 .enumerate()
                 .map(|(idx, tests)| XrayNodeTargets {
                     node: idx + 1,
-                    endpoints: tests.iter().map(|test| test.endpoint).collect(),
+                    endpoints: tests.iter().map(|test| test.endpoint.clone()).collect(),
                 })
                 .collect(),
+            rounds: options.rounds,
         });
         let mut remaining = Vec::new();
         for (idx, tests) in tests.iter().enumerate() {
             let mut endpoints = Vec::new();
             for test in tests {
-                if let Some(row) = &test.row {
-                    emit(Event::XrayUpdate {
-                        node: idx + 1,
-                        row: row.clone(),
-                    });
-                } else {
-                    endpoints.push(test.endpoint);
+                if test.pending() {
+                    endpoints.push(test.endpoint.clone());
+                } else if let Some(row) = &test.row {
+                    let mut row = row.clone();
+                    row.notes.clone_from(&test.notes);
+                    emit(Event::XrayUpdate { node: idx + 1, row });
                 }
             }
             if !endpoints.is_empty() {
@@ -1173,11 +1334,10 @@ impl<E: Fn(Event) + Sync> Runner<'_, E> {
         if remaining.is_empty() {
             return Ok(());
         }
-        if !self.xray.is_file() {
-            return Err("缺少 Xray，无法复测".into());
-        }
-        let scans = record.scans_by_default();
-        let ports: Vec<_> = record.nodes.iter().map(|node| node.default_port).collect();
+        let xray = self
+            .xray
+            .filter(|engine| engine.is_file())
+            .ok_or("缺少 Xray，无法测速")?;
         let targets: Vec<_> = remaining
             .iter()
             .map(|(_, node, endpoints)| (*node, endpoints.as_slice()))
@@ -1192,34 +1352,42 @@ impl<E: Fn(Event) + Sync> Runner<'_, E> {
             stage: Stage::Xray,
             progress: Some([done, total]),
         });
+        let work =
+            PrivateDir::new(std::env::temp_dir().join(format!("cftool-{}", Uuid::new_v4())))?;
         let saved = Mutex::new((record, done));
+        let rounds = options.rounds;
         xray::retest(
-            self.xray,
-            work,
+            xray,
+            work.path(),
             &targets,
+            &options,
             self.control,
             |_| (),
             |index, mut row| {
                 let idx = remaining[index].0;
-                if let Some(cfst) = scans[&ports[idx]]
-                    .iter()
-                    .find(|cfst| cfst.endpoint == row.endpoint)
-                {
-                    row.notes.clone_from(&cfst.notes);
-                }
-                if row.sent == xray::ROUNDS {
+                if row.sent >= rounds {
                     let (record, done) = &mut *saved.lock().unwrap();
-                    let test = record.retests.as_mut().unwrap()[idx]
+                    let test = record.retests[idx]
                         .iter_mut()
                         .find(|test| test.endpoint == row.endpoint)
                         .ok_or("Xray 返回未知的入口")?;
+                    row.notes.clone_from(&test.notes);
                     test.row = Some(row.clone());
+                    test.rerun = false;
                     history::save(self.root, id, record, None)?;
                     *done += 1;
                     emit(Event::Stage {
                         stage: Stage::Xray,
                         progress: Some([*done, total]),
                     });
+                } else {
+                    let (record, _) = &*saved.lock().unwrap();
+                    if let Some(test) = record.retests[idx]
+                        .iter()
+                        .find(|test| test.endpoint == row.endpoint)
+                    {
+                        row.notes.clone_from(&test.notes);
+                    }
                 }
                 emit(Event::XrayUpdate { node: idx + 1, row });
                 Ok(())
@@ -1229,9 +1397,228 @@ impl<E: Fn(Event) + Sync> Runner<'_, E> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_favorites_xray(
+    entries: &[FavoriteEntry],
+    endpoints: &[Endpoint],
+    node_text: &str,
+    settings: &HashMap<String, String>,
+    engine: &Path,
+    control: &Control,
+    emit: impl Fn(Event) + Sync,
+    on_row_done: impl Fn(Endpoint, FavoriteXray) -> Result<()> + Sync,
+) -> Result<BTreeMap<Endpoint, Vec<FavoriteXray>>> {
+    let selected: Vec<Endpoint> = {
+        let mut seen = BTreeSet::new();
+        endpoints
+            .iter()
+            .filter(|ep| seen.insert((*ep).clone()))
+            .cloned()
+            .collect()
+    };
+    if selected.is_empty() {
+        return Err("请先添加或勾选要测速的入口".into());
+    }
+    let nodes = parse_nodes(node_text, engine)?;
+    let options = xray::Options::parse(settings)?;
+    let unique_ips: BTreeSet<IpAddr> = selected.iter().filter_map(Endpoint::ip).collect();
+    let has_domains = selected.iter().any(|ep| !ep.is_ip());
+    confirm_network(&unique_ips, has_domains, control, &emit)?;
+    control.check()?;
+    emit(stage(Stage::PreparingXray));
+    control.check()?;
+
+    let notes_by_endpoint: HashMap<Endpoint, Vec<String>> = entries
+        .iter()
+        .map(|entry| (entry.endpoint.clone(), entry.notes.clone()))
+        .collect();
+
+    let selected_items: Vec<_> = selected
+        .iter()
+        .map(|endpoint| CandidateItem {
+            endpoint: endpoint.to_string(),
+            notes: notes_by_endpoint.get(endpoint).cloned().unwrap_or_default(),
+        })
+        .collect();
+    let groups: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| CandidateGroup {
+            node: Some(idx + 1),
+            node_name: node.name.clone(),
+            default_port: node.port,
+            items: selected_items.clone(),
+        })
+        .collect();
+
+    emit(Event::Candidates {
+        history_id: "favorites".into(),
+        groups,
+    });
+    emit(Event::XrayTargets {
+        targets: (0..nodes.len())
+            .map(|idx| XrayNodeTargets {
+                node: idx + 1,
+                endpoints: selected.clone(),
+            })
+            .collect(),
+        rounds: options.rounds,
+    });
+
+    let total = nodes.len() * selected.len();
+    emit(Event::Stage {
+        stage: Stage::Xray,
+        progress: Some([0, total]),
+    });
+
+    let work = PrivateDir::new(std::env::temp_dir().join(format!("cftool-{}", Uuid::new_v4())))?;
+    let targets: Vec<_> = nodes
+        .iter()
+        .map(|node| (node, selected.as_slice()))
+        .collect();
+    let fingerprints: Vec<String> = nodes.iter().map(xray::Node::fingerprint).collect();
+    let done = Mutex::new(0usize);
+    let rounds = options.rounds;
+
+    let results = xray::retest(
+        engine,
+        work.path(),
+        &targets,
+        &options,
+        control,
+        |_| (),
+        |node_idx, mut row| {
+            if let Some(notes) = notes_by_endpoint.get(&row.endpoint) {
+                row.notes.clone_from(notes);
+            }
+            if row.sent >= rounds {
+                on_row_done(
+                    row.endpoint.clone(),
+                    FavoriteXray {
+                        node_fingerprint: fingerprints[node_idx].clone(),
+                        node_name: nodes[node_idx].name.clone(),
+                        row: row.clone(),
+                    },
+                )?;
+                let mut count = done.lock().unwrap();
+                *count += 1;
+                emit(Event::Stage {
+                    stage: Stage::Xray,
+                    progress: Some([*count, total]),
+                });
+            }
+            emit(Event::XrayUpdate {
+                node: node_idx + 1,
+                row,
+            });
+            Ok(())
+        },
+    )?;
+
+    let mut by_endpoint: BTreeMap<Endpoint, Vec<FavoriteXray>> =
+        selected.iter().map(|ep| (ep.clone(), Vec::new())).collect();
+    for (node_idx, rows) in results.into_iter().enumerate() {
+        for mut row in rows {
+            if let Some(notes) = notes_by_endpoint.get(&row.endpoint) {
+                row.notes.clone_from(notes);
+            }
+            if let Some(list) = by_endpoint.get_mut(&row.endpoint) {
+                list.push(FavoriteXray {
+                    node_fingerprint: fingerprints[node_idx].clone(),
+                    node_name: nodes[node_idx].name.clone(),
+                    row,
+                });
+            }
+        }
+    }
+
+    emit(stage(Stage::Completed));
+    Ok(by_endpoint)
+}
+
+pub fn resolve_favorite_xray_node(
+    node_text: &str,
+    fingerprint: &str,
+) -> Result<(String, xray::Node)> {
+    let parsed = parse_node_entries(node_text)?;
+    if parsed.is_empty() {
+        return Err("请填写有效的 VLESS 节点".into());
+    }
+
+    parsed
+        .into_iter()
+        .find(|(_, node)| node.fingerprint() == fingerprint)
+        .ok_or_else(|| "未找到原 VLESS 节点，请恢复节点配置或重新执行 Xray 测速".into())
+}
+
+pub fn retest_favorite_xray(
+    endpoint: Endpoint,
+    link: &str,
+    settings: &HashMap<String, String>,
+    engine: &Path,
+    control: &Control,
+    progress: impl Fn(RowEvent) + Sync,
+) -> Result<Row<Endpoint>> {
+    if !engine.is_file() {
+        return Err("缺少 Xray，无法复测".into());
+    }
+    let options = xray::Options::parse(settings)?;
+    let (ips, has_unresolved) = match &endpoint {
+        Endpoint::Ip(addr) => (BTreeSet::from([addr.ip()]), false),
+        Endpoint::Domain { .. } => (BTreeSet::new(), true),
+    };
+    confirm_network(&ips, has_unresolved, control, &|event| {
+        if let Event::RouteWarning { message } = event {
+            progress(RowEvent::RouteWarning { message });
+        }
+    })?;
+    let work = PrivateDir::new(std::env::temp_dir().join(format!("cftool-{}", Uuid::new_v4())))?;
+    retest_xray_one(
+        endpoint,
+        link,
+        &options,
+        engine,
+        work.path(),
+        control,
+        progress,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_contract_and_favorite_identity() {
+        assert_eq!(
+            serde_json::to_value(RowEvent::RouteWarning {
+                message: "unconfirmed".into()
+            })
+            .unwrap(),
+            serde_json::json!({"kind":"routeWarning","message":"unconfirmed"})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Accepted).unwrap(),
+            serde_json::json!({"kind":"accepted"})
+        );
+        let base = "vless://00000000-0000-4000-8000-000000000001@edge.example?type=ws&security=tls";
+        let original = xray::Node::parse(base).unwrap().fingerprint();
+        let other = base.replace("edge.example", "other.example");
+        let disabled = base.replace("edge.example", "disabled.example");
+        let text = format!("# {disabled}#disabled\n{other}#same\n{base}#same");
+        assert_eq!(
+            resolve_favorite_xray_node(&text, &original)
+                .unwrap()
+                .1
+                .fingerprint(),
+            original
+        );
+        assert!(
+            resolve_favorite_xray_node(&text, &xray::Node::parse(&disabled).unwrap().fingerprint())
+                .is_err()
+        );
+        assert!(resolve_favorite_xray_node(&other, &original).is_err());
+    }
 
     #[test]
     fn cancelling_network_preflight_for_subscription_only_does_not_create_a_task() {
@@ -1241,7 +1628,8 @@ mod tests {
         let Err(error) = run(
             Request {
                 ips: "https://example.invalid/ips".into(),
-                nodes: String::new(),
+                candidate_limit: 256,
+                ports: candidates::CfstPorts::default(),
                 settings: HashMap::new(),
             },
             || panic!("preflight must run before selecting engines"),
@@ -1270,7 +1658,8 @@ mod tests {
         let control = Control::default();
         let request = |ips: &str| Request {
             ips: ips.into(),
-            nodes: String::new(),
+            candidate_limit: 256,
+            ports: candidates::CfstPorts::default(),
             settings: HashMap::new(),
         };
         let Err(error) = run(
@@ -1289,7 +1678,7 @@ mod tests {
         assert!(
             run(
                 request("https://example.invalid/ips"),
-                || (PathBuf::new(), PathBuf::new()),
+                PathBuf::new,
                 &root,
                 &control,
                 |event| match event {
@@ -1314,7 +1703,7 @@ mod tests {
                 Event::Subscription { line: 1 },
             ]
         );
-        assert!(history::list(&root).unwrap().is_empty());
+        assert!(history::list(&root, None).unwrap().is_empty());
     }
 
     #[test]
@@ -1335,7 +1724,7 @@ mod tests {
     }
 
     #[test]
-    fn resumes_the_same_adaptive_cfst_batch_without_repeating_an_empty_batch() {
+    fn runs_one_cfst_batch_per_port_and_resumes_without_repeating_saved_batches() {
         use std::{
             os::unix::fs::PermissionsExt,
             sync::atomic::{AtomicUsize, Ordering},
@@ -1351,13 +1740,22 @@ mod tests {
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -f) input="$2" ;;
+    -n) threads="$2" ;;
+    -tp) port="$2" ;;
     -o) output="$2" ;;
   esac
   shift
 done
+expected=$(wc -l < "$input" | tr -d '[:space:]')
+[ "$expected" -le 2 ] || expected=2
+[ "$threads" -eq "$expected" ] || exit 1
 printf '%s\n' '{CFST_HEADER}' > "$output"
 while read -r ip; do
-  case "$ip" in 127.0.0.1|127.0.0.2) continue ;; esac
+  case "$ip" in
+    127.0.0.8) [ "$port" = 443 ] || exit 1 ;;
+    *) [ "$port" = 8443 ] || exit 1 ;;
+  esac
+  case "$ip" in 127.0.0.1|127.0.0.2|127.0.0.8) continue ;; esac
   printf '%s,3,2,0.33333333333333337,2.15,1.25,HKG\n' "$ip" >> "$output"
 done < "$input"
 "#
@@ -1367,7 +1765,7 @@ done < "$input"
         fs::set_permissions(&cfst, fs::Permissions::from_mode(0o700)).unwrap();
 
         let ips = (1..=7)
-            .map(|n| format!("127.0.0.{n} # 备注 {n}"))
+            .map(|n| format!("127.0.0.{n}:8443 # 备注 {n}"))
             .collect::<Vec<_>>()
             .join("\n");
         let settings = HashMap::from([("n".into(), "2".into())]);
@@ -1376,39 +1774,56 @@ done < "$input"
         assert!(
             run(
                 Request {
-                    ips: ips.clone(),
-                    nodes: String::new(),
+                    ips: format!("{ips}\n127.0.0.8"),
+                    candidate_limit: 256,
+                    ports: candidates::CfstPorts::fixed(443),
                     settings: settings.clone()
                 },
-                || (cfst.clone(), cfst.clone()),
+                || cfst.clone(),
                 &root,
                 &stopped,
                 |event| {
                     if matches!(event, Event::RouteWarning { .. }) {
                         stopped.approve();
                     }
-                    if matches!(event, Event::CfstBatchStart { .. })
+                    if let Event::CfstBatchStart { endpoints, .. } = event
                         && started.fetch_add(1, Ordering::Relaxed) == 1
                     {
+                        assert_eq!(endpoints.len(), 7);
+                        assert!(endpoints.iter().all(|endpoint| endpoint.port() == 8443));
                         stopped.cancel();
                     }
                 }
             )
             .is_err()
         );
-        let entries = history::list(&root).unwrap();
+        let entries = history::list(&root, Some(Kind::Cfst)).unwrap();
         assert_eq!(entries.len(), 1);
+        assert!(history::list(&root, Some(Kind::Xray)).unwrap().is_empty());
         assert_eq!(entries[0].status, Status::Paused);
         let id = &entries[0].id;
         let mut record = history::load(&root, id).unwrap();
         let scan = &record.scans[0];
-        assert_eq!(scan.done_end(), 2);
+        assert_eq!((scan.port, scan.done_end()), (443, 1));
         assert_eq!(scan.batches[0].rows.as_deref(), Some(&[][..]));
-        assert_eq!(scan.batches[1].end, 6);
-        assert!(scan.batches[1].rows.is_none());
-        record.status = Status::Running; // The last durable state after a hard exit.
+        let scan = &mut record.scans[1];
+        assert_eq!((scan.port, scan.batches[0].end), (8443, 7));
+        assert!(scan.batches[0].rows.is_none());
+
+        // Recreate a legacy checkpoint with only a prefix saved for this port.
+        scan.batches = vec![
+            Batch {
+                end: 2,
+                rows: Some(Vec::new()),
+            },
+            Batch { end: 6, rows: None },
+        ];
+        record.status = Status::Running;
         history::save(&root, id, &record, None).unwrap();
-        assert_eq!(history::list(&root).unwrap()[0].status, Status::Interrupted);
+        assert_eq!(
+            history::list(&root, Some(Kind::Cfst)).unwrap()[0].status,
+            Status::Interrupted
+        );
 
         let resumed = Control::default();
         let starts = Mutex::new(Vec::new());
@@ -1433,7 +1848,7 @@ done < "$input"
             .flatten()
             .map(|endpoint| endpoint.ip().to_string())
             .collect();
-        assert_eq!(starts.iter().map(Vec::len).collect::<Vec<_>>(), [4, 1]);
+        assert_eq!(starts.iter().map(Vec::len).collect::<Vec<_>>(), [5]);
         assert_eq!(
             replayed,
             [
@@ -1444,42 +1859,29 @@ done < "$input"
                 "127.0.0.7"
             ]
         );
-        assert_eq!(history::list(&root).unwrap()[0].id, *id);
-        assert_eq!(history::list(&root).unwrap()[0].status, Status::Completed);
+        assert_eq!(
+            history::list(&root, Some(Kind::Cfst)).unwrap()[0].status,
+            Status::Completed
+        );
         assert_eq!(history::load(&root, id).unwrap().groups(), result);
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2); // History JSON and writer lock only.
         let first = &result[0].cfst[0];
         assert_eq!(first.colo.as_deref(), Some("HKG"));
         assert_eq!(first.notes, ["备注 3"]);
-        let single = retest_history(&root, id, first.endpoint, None, RetestKind::Cfst, "").unwrap();
-        let SingleTest::Cfst { settings: saved } = &single.test else {
-            panic!("expected CFST")
-        };
-        assert_eq!(saved["n"], "2");
-        let retest = Control::default();
-        retest_one(single, &cfst, &retest, |message| {
-            if message.starts_with("测速前提示：") {
-                retest.approve();
-            }
-        })
-        .unwrap();
-        assert_eq!(history::load(&root, id).unwrap().groups(), result);
-        assert_eq!(batch_size(200, Duration::from_secs(40)), 100);
-        assert_eq!(batch_size(200, Duration::from_secs(8)), 250);
 
         let download = Control::default();
         let starts = AtomicUsize::new(0);
         run(
             Request {
-                ips,
-                nodes: String::new(),
+                ips: format!("{ips}\n127.0.0.8"),
+                candidate_limit: 256,
+                ports: candidates::CfstPorts::fixed(443),
                 settings: HashMap::from_iter(
                     settings
                         .into_iter()
                         .chain([("download".into(), "yes".into())]),
                 ),
             },
-            || (cfst.clone(), cfst.clone()),
+            || cfst.clone(),
             &root,
             &download,
             |event| match event {
@@ -1487,19 +1889,223 @@ done < "$input"
                     download.approve();
                 }
                 Event::CfstBatchStart { endpoints, .. } => {
-                    assert_eq!(endpoints.len(), 7);
+                    let port = endpoints[0].port();
+                    assert!(endpoints.iter().all(|endpoint| endpoint.port() == port));
+                    assert_eq!(
+                        (port, endpoints.len()),
+                        if port == 8443 { (8443, 7) } else { (443, 1) }
+                    );
                     starts.fetch_add(1, Ordering::Relaxed);
                 }
                 _ => (),
             },
         )
         .unwrap();
-        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        assert_eq!(starts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn retests_cfst_latency_and_download_independently() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = PrivateDir::new(std::env::temp_dir().join(Uuid::new_v4().to_string())).unwrap();
+        let root = temp.path();
+        let cfst = root.join("cfst");
+        fs::write(
+            &cfst,
+            format!(
+                r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -f) input="$2" ;;
+    -n) threads="$2" ;;
+    -tp) port="$2" ;;
+    -t) attempts="$2" ;;
+    -dd) no_download=yes ;;
+    -url) url="$2" ;;
+    -o) output="$2" ;;
+  esac
+  shift
+done
+[ "$threads:$port:$attempts" = 1:8443:3 ] || exit 1
+[ "$(cat "$input")" = 127.0.0.1 ] || exit 1
+printf '%s\n' '{CFST_HEADER}' > "$output"
+if [ "$no_download" = yes ]; then
+  [ -z "$url" ] || exit 1
+  [ -e "$0.empty" ] || printf '%s\n' '127.0.0.1,3,3,0,9,0,NRT' >> "$output"
+else
+  [ "$url" = https://cf.xiu2.xyz/url ] || exit 1
+  speed=12.5
+  [ ! -e "$0.empty" ] || speed=0
+  printf '%s\n' "127.0.0.1,3,2,0.33,50,$speed,LAX" >> "$output"
+fi
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cfst, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut rows = parse_cfst(
+            &format!("{CFST_HEADER}\n127.0.0.1,3,3,0,1,0,HKG\n127.0.0.2,3,3,0,2,0,SIN\n"),
+            8443,
+            false,
+        )
+        .unwrap();
+        rows[0].notes = vec!["原备注".into()];
+        let original = rows[0].clone();
+        let endpoint = original.endpoint;
+        let other = rows[1].clone();
+        let settings = HashMap::from([
+            ("t".into(), "3".into()),
+            ("n".into(), "200".into()),
+            ("download".into(), "no".into()),
+        ]);
+        let mut record = Record::new_cfst(
+            settings.clone(),
+            vec![Scan {
+                default_port: 443,
+                port: 8443,
+                items: rows
+                    .iter()
+                    .map(|row| CandidateItem {
+                        endpoint: row.endpoint,
+                        notes: row.notes.clone(),
+                    })
+                    .collect(),
+                batches: vec![Batch {
+                    end: rows.len(),
+                    rows: Some(rows),
+                }],
+            }],
+        );
+        record.status = Status::Completed;
+        let id = history::new_id();
+        history::save(root, &id, &record, None).unwrap();
+
+        let retest =
+            |download, cancel| {
+                let control = Control::default();
+                retest_cfst_history(root, &id, endpoint, download, &cfst, &control, |event| {
+                    match event {
+                        RowEvent::RouteWarning { .. } => assert!(control.approve()),
+                        RowEvent::Progress { .. } if cancel => control.cancel(),
+                        _ => {}
+                    }
+                })
+            };
+        let updated = retest(true, false).unwrap().groups.unwrap();
+        let mut expected = original;
+        expected.speed = Some(12.5);
+        assert_eq!(updated[0].cfst, [expected.clone(), other.clone()]);
+
+        let updated = retest(false, false).unwrap().groups.unwrap();
+        expected.latency = Some(9.0);
+        expected.colo = Some("NRT".into());
+        assert_eq!(updated[0].cfst, [other, expected]);
+
+        fs::write(root.join("cfst.empty"), "").unwrap();
+        assert!(retest(true, false).unwrap().groups.is_none());
+        assert!(retest(false, false).unwrap().groups.is_none());
+        assert!(retest(true, true).is_err());
+        let saved = history::load(root, &id).unwrap();
+        assert_eq!(saved.settings, settings);
+        assert_eq!(saved.groups(), updated);
+    }
+
+    #[test]
+    fn checkpoints_unified_xray_targets_and_skips_commented_nodes() {
+        let temp = PrivateDir::new(std::env::temp_dir().join(Uuid::new_v4().to_string())).unwrap();
+        let root = temp.path();
+        let engine = std::env::current_exe().unwrap();
+        let credential = "98765432-0000-4000-8000-000000000001";
+        let first = format!("vless://{credential}@node.example:8443?type=ws&security=tls");
+        let second = format!("vless://{credential}@node.example?type=ws&security=tls");
+        let commented = format!("# {first}&path=/ignored");
+        let nodes = format!("{commented}\n{first}\n{first}\n{second}");
+        let control = Control::default();
+        let pause_before_engine = |event| match event {
+            Event::RouteWarning { .. } => assert!(control.approve()),
+            Event::Candidates { .. } => control.cancel(),
+            Event::CfstBatchStart { .. } => panic!("xray tests must not run CFST"),
+            _ => (),
+        };
+        for invalid in [
+            "edge.example:0",
+            "edge.example:65536",
+            "edge.example:",
+            "http://edge.example/targets.txt",
+        ] {
+            let error = run_xray(
+                invalid,
+                &nodes,
+                &HashMap::new(),
+                &engine,
+                root,
+                &control,
+                |_| {
+                    panic!("invalid input must not start a probe");
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("第 1 行"));
+        }
+        let xray_settings = HashMap::from([("rounds".into(), "4".into())]);
+        assert!(
+            run_xray(
+                "104.16.0.1#HKG\n2edge.example:443#优选 | 三网\n2edge.example:443\nEdge.Example\n# 纯备注\n",
+                &nodes,
+                &xray_settings,
+                &engine,
+                root,
+                &control,
+                pause_before_engine,
+            )
+            .is_err()
+        );
+        let entries = history::list(root, Some(Kind::Xray)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(history::list(root, Some(Kind::Cfst)).unwrap().is_empty());
+        let id = &entries[0].id;
+        let mut record = history::load(root, id).unwrap();
+        assert_eq!(record.status, Status::Paused);
+        assert!(record.scans.is_empty());
+        assert_eq!(record.nodes.len(), 2);
+        let groups = record.candidates();
+        for (group, (ip_fallback, domain_fallback)) in groups.iter().zip([
+            ("104.16.0.1:8443", "edge.example:8443"),
+            ("104.16.0.1:443", "edge.example:443"),
+        ]) {
+            assert_eq!(group.items.len(), 3);
+            let endpoints: Vec<_> = group.items.iter().map(|i| i.endpoint.as_str()).collect();
+            assert!(endpoints.contains(&ip_fallback));
+            assert!(endpoints.contains(&"2edge.example:443"));
+            assert!(endpoints.contains(&domain_fallback));
+        }
+        let test = &mut record.retests[0][0];
+        test.row = Some(Row {
+            endpoint: test.endpoint.clone(),
+            sent: 4,
+            received: 0,
+            loss: 1.0,
+            latency: None,
+            latency_min: None,
+            latency_max: None,
+            speed: None,
+            colo: None,
+            notes: Vec::new(),
+        });
+        history::save(root, id, &record, None).unwrap();
+        assert_eq!(
+            history::load(root, id).unwrap().groups()[0].xray[0].notes,
+            record.retests[0][0].notes
+        );
+        let json = fs::read_to_string(root.join(format!("{id}.json"))).unwrap();
+        assert!(!json.contains(credential));
     }
 
     #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     #[test]
-    fn resumes_appended_xray_without_rerunning_cfst_or_storing_node_credentials() {
+    fn runs_resumes_reruns_and_retests_unified_xray() {
         use std::net::TcpListener;
 
         let tmp = PrivateDir::new(std::env::temp_dir().join(Uuid::new_v4().to_string())).unwrap();
@@ -1508,49 +2114,23 @@ done < "$input"
         let second = TcpListener::bind("127.0.0.1:0").unwrap();
         let a = first.local_addr().unwrap();
         let b = second.local_addr().unwrap();
-        let binaries = crate::engines::test_binaries();
-        let cfst = binaries.join("cfst");
-        let xray = binaries.join("xray");
-        let control = Control::default();
-        let (report, source) = run(
-            Request {
-                ips: format!("{a} # 一\n{b} # 二"),
-                nodes: String::new(),
-                settings: HashMap::from([("n".into(), "1".into()), ("t".into(), "1".into())]),
-            },
-            || (cfst.clone(), xray.clone()),
-            root,
-            &control,
-            |event| {
-                if matches!(event, Event::RouteWarning { .. }) {
-                    control.approve();
-                }
-            },
-        )
-        .unwrap();
-        let source = source.unwrap();
-        let original = report.groups;
-        assert_eq!(report.id, source.history_id);
-        assert_eq!(original[0].cfst.len(), 2);
-        drop((first, second)); // A finished 0/3 result is still a checkpoint.
+        drop((first, second));
+        let xray = crate::engines::test_binaries().join("xray");
         let credential = "98765432-0000-4000-8000-000000000001";
-        let node = format!("vless://{credential}@example.invalid:8443?type=ws&security=tls");
-        let path = root.join(format!("{}.json", report.id));
-        let original_json = fs::read(&path).unwrap();
-        let cancelled = Control::default();
-        assert!(
-            append_xray(&source, &node, &xray, root, &cancelled, |event| {
-                assert_eq!(event, stage(Stage::CheckingNetwork));
-                cancelled.cancel();
-            })
-            .is_err()
-        );
-        assert_eq!(fs::read(&path).unwrap(), original_json);
+        let node =
+            format!("vless://{credential}@example.invalid:8443?type=ws&security=tls#ORA-CDN");
+        let settings = HashMap::from([
+            ("rounds".into(), "2".into()),
+            ("timeout".into(), "1".into()),
+        ]);
+        let targets = format!("{a} # 一\n{b} # 二");
+
         let stopping = Control::default();
         assert!(
-            append_xray(
-                &source,
+            run_xray(
+                &targets,
                 &node,
+                &settings,
                 &xray,
                 root,
                 &stopping,
@@ -1558,99 +2138,136 @@ done < "$input"
                     Event::RouteWarning { .. } => {
                         stopping.approve();
                     }
-                    Event::XrayUpdate { row, .. } if row.sent == xray::ROUNDS => stopping.cancel(),
-                    Event::CfstBatchStart { .. } => panic!("append must not run CFST"),
+                    Event::XrayUpdate { row, .. } if row.sent == 2 => stopping.cancel(),
                     _ => (),
                 }
             )
             .is_err()
         );
-        let entries = history::list(root).unwrap();
+
+        let entries = history::list(root, Some(Kind::Xray)).unwrap();
         assert_eq!(entries.len(), 1);
         let id = &entries[0].id;
-        assert_eq!(id, &source.history_id);
-        let partial = history::load(root, id).unwrap();
-        assert_eq!(partial.status, Status::Paused);
-        assert!(partial.appended_xray && partial.source_id.is_none());
-        let partial_groups = partial.groups();
-        assert_eq!(partial_groups[0], original[0]);
-        let completed = &partial_groups[1].xray[0];
-        assert_eq!((completed.sent, completed.received), (3, 0));
-        assert_eq!(partial_groups[1].xray.len(), 1);
-        let missing = Control::default();
-        assert!(
-            resume(id, "", (&cfst, &xray), root, &missing, |event| {
-                if matches!(event, Event::RouteWarning { .. }) {
-                    missing.approve();
-                }
-            })
-            .unwrap_err()
-            .to_string()
-            .contains("已缺失")
-        );
+        assert_eq!(history::load(root, id).unwrap().status, Status::Paused);
 
         let control = Control::default();
-        let stages = Mutex::new(Vec::new());
-        let combined = resume(
+        let groups = resume(id, &node, (&xray, &xray), root, &control, |event| {
+            if matches!(event, Event::RouteWarning { .. }) {
+                control.approve();
+            }
+        })
+        .unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].xray.len(), 2);
+        assert!(groups[0].xray.iter().all(|row| row.sent == 2));
+
+        let rerun = Control::default();
+        let report = rerun_xray(
             id,
+            &BTreeSet::from([Endpoint::Ip(a)]),
             &node,
-            (&cfst, &xray),
+            &HashMap::from([
+                ("rounds".into(), "1".into()),
+                ("timeout".into(), "1".into()),
+            ]),
+            &xray,
             root,
-            &control,
-            |event| match event {
-                Event::RouteWarning { .. } => {
-                    control.approve();
+            &rerun,
+            |event| {
+                if matches!(event, Event::RouteWarning { .. }) {
+                    rerun.approve();
                 }
-                Event::CfstBatchStart { .. } => panic!("resume must not rerun CFST"),
-                Event::Stage { .. } => stages.lock().unwrap().push(event),
-                Event::XrayUpdate { row, .. } if row.endpoint == completed.endpoint => {
-                    assert_eq!(row, *completed)
-                }
-                _ => (),
             },
         )
         .unwrap();
-        assert_eq!(
-            stages.into_inner().unwrap(),
-            [
-                stage(Stage::CheckingNetwork),
-                stage(Stage::PreparingXray),
-                Event::Stage {
-                    stage: Stage::Xray,
-                    progress: Some([1, 2])
-                },
-                Event::Stage {
-                    stage: Stage::Xray,
-                    progress: Some([2, 2])
-                },
-                stage(Stage::SavingResults),
-                stage(Stage::Completed),
-            ]
-        );
-        assert_eq!(combined[0], original[0]);
-        assert_eq!(combined[1].xray.len(), 2);
-        assert_eq!(history::load(root, id).unwrap().groups(), combined);
-        let duplicate = Control::default();
-        assert!(
-            append_xray(&source, &node, &xray, root, &duplicate, |_| panic!(
-                "already appended"
-            ))
-            .is_err()
-        );
-        let json = fs::read_to_string(root.join(format!("{id}.json"))).unwrap();
-        assert!(!json.contains(credential) && !json.contains("vless://"));
-        assert!(retest_history(root, id, a, Some(1), RetestKind::Xray, &node).is_ok());
+        let row_a = report.groups[0]
+            .xray
+            .iter()
+            .find(|r| r.endpoint == Endpoint::Ip(a))
+            .unwrap();
+        assert_eq!(row_a.sent, 1);
+
+        let changes = [(a, 2_u32), (b, 1)];
+        std::thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::channel();
+            let node = &node;
+            let xray = &xray;
+            let jobs = changes.map(|(endpoint, rounds)| {
+                let (release, gate) = std::sync::mpsc::channel();
+                let gate = Mutex::new(Some(gate));
+                let started = started.clone();
+                let job = scope.spawn(move || {
+                    let control = Control::default();
+                    let settings = HashMap::from([
+                        ("timeout".into(), "1".into()),
+                        ("rounds".into(), rounds.to_string()),
+                    ]);
+                    let row = retest_xray_history(
+                        root,
+                        HistoryXrayRetest {
+                            id,
+                            endpoint: Endpoint::Ip(endpoint),
+                            node: 1,
+                            nodes: node,
+                            settings: &settings,
+                        },
+                        xray,
+                        &control,
+                        |msg| match msg {
+                            RowEvent::RouteWarning { .. } => {
+                                control.approve();
+                            }
+                            RowEvent::Progress { .. } => {
+                                if let Some(gate) = gate.lock().unwrap().take() {
+                                    started.send(()).unwrap();
+                                    gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                                }
+                            }
+                            RowEvent::Accepted => (),
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(row.sent, rounds);
+                });
+                (release, job)
+            });
+            for _ in &jobs {
+                ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            assert!(history::lock(root).is_err());
+            for (release, _) in &jobs {
+                release.send(()).unwrap();
+            }
+            for (_, job) in jobs {
+                job.join().unwrap();
+            }
+        });
+        let saved = history::load(root, id).unwrap();
+        for (endpoint, rounds) in changes {
+            let row = saved.retests[0]
+                .iter()
+                .find(|test| test.endpoint == Endpoint::Ip(endpoint))
+                .unwrap()
+                .row
+                .as_ref()
+                .unwrap();
+            assert_eq!(row.sent, rounds);
+        }
     }
 
     #[test]
     fn validates_candidate_addresses_and_cfst_settings() {
         let ips = candidates::parse("127.0.0.1 # note\n[2001:db8::1]:8443\n2001:db8::2")
             .unwrap()
-            .ips;
-        assert_eq!(ips[0].note, "note");
-        assert_eq!(ips[1].ip, "2001:db8::1".parse::<IpAddr>().unwrap());
-        assert_eq!(ips[1].port, Some(8443));
-        assert_eq!(ips[2].port, None);
+            .prepare(candidates::CfstPorts::fixed(443), 256)
+            .resolve(|_, _| unreachable!())
+            .unwrap();
+        assert_eq!(
+            ips[&"127.0.0.1:443".parse().unwrap()],
+            BTreeSet::from(["note".into()])
+        );
+        assert!(ips.contains_key(&"[2001:db8::1]:8443".parse().unwrap()));
+        assert!(ips.contains_key(&"[2001:db8::2]:443".parse().unwrap()));
         for input in [
             "1.1.1.1:0",
             "[fe80::1%0]:443",
@@ -1667,8 +2284,10 @@ done < "$input"
     fn resolves_https_subscriptions_without_trusting_their_contents() {
         let url = "https://example.invalid/ips?key=secret";
         let body = "\u{feff}104.25.245.128:443#微测优选 | 移动 | HKG | 104.25.245.128\r\n[2606:4700::1111]:8443#CFYes优选 | 电信 | [2606:4700::1111]\r\n";
-        let input = candidates::parse(&format!("127.0.0.1\n{url} # note\n{url}")).unwrap();
-        assert_eq!(input.ips.len(), 1);
+        let input = candidates::parse(&format!("127.0.0.1\n{url} # note\n{url}"))
+            .unwrap()
+            .prepare(candidates::CfstPorts::fixed(443), 256);
+        assert_eq!(input.ips().len(), 1);
         assert!(input.has_subscriptions());
         let mut downloads = 0;
         let ips = input
@@ -1681,10 +2300,12 @@ done < "$input"
             .unwrap();
         assert_eq!(downloads, 1);
         assert_eq!(ips.len(), 3);
-        assert_eq!(ips[0].ip, "127.0.0.1".parse::<IpAddr>().unwrap());
-        assert_eq!(ips[1].port, Some(443));
-        assert_eq!(ips[1].note, "微测优选 | 移动 | HKG | 104.25.245.128");
-        assert_eq!(ips[2].port, Some(8443));
+        assert!(ips.contains_key(&"127.0.0.1:443".parse().unwrap()));
+        assert_eq!(
+            ips[&"104.25.245.128:443".parse().unwrap()],
+            BTreeSet::from(["微测优选 | 移动 | HKG | 104.25.245.128".into()])
+        );
+        assert!(ips.contains_key(&"[2606:4700::1111]:8443".parse().unwrap()));
         assert_eq!(
             candidates::import_ip_subscription(body).unwrap().join("\n"),
             body.trim_start_matches('\u{feff}')
@@ -1701,6 +2322,7 @@ done < "$input"
         ] {
             let err = candidates::parse(url)
                 .unwrap()
+                .prepare(candidates::CfstPorts::fixed(443), 256)
                 .resolve(|_, _| Ok(format!("1.1.1.1\n{entry}")))
                 .unwrap_err()
                 .to_string();
@@ -1710,12 +2332,14 @@ done < "$input"
         assert!(
             candidates::parse(url)
                 .unwrap()
+                .prepare(candidates::CfstPorts::fixed(443), 256)
                 .resolve(|_, _| Ok("# no candidates".into()))
                 .is_err()
         );
         assert!(
             candidates::parse(url)
                 .unwrap()
+                .prepare(candidates::CfstPorts::fixed(443), 256)
                 .resolve(|_, _| Ok("1.1.1.1\n".repeat(1025)))
                 .is_err()
         );

@@ -3,7 +3,9 @@ import { test } from 'node:test'
 import {
   cfstSettingsSchema,
   defaultCfstSettings,
+  storedCfstSettingsSchema,
   toProbeSettings,
+  toSavedCfstSettings,
 } from '../src/cfst-settings-schema.ts'
 
 function invalidFields(patch) {
@@ -41,6 +43,48 @@ test('reports numeric drafts, integer/range rules and related fields by name', (
     'cfcolo',
   ])
   assert.deepEqual(invalidFields({ 'httping-code': NaN, dn: 0, tlr: 0.025 }), [])
+  for (const fallbackPort of [NaN, 0, 2.5, 65535]) {
+    assert.deepEqual(invalidFields({ fallbackPort }), ['fallbackPort'])
+  }
+  assert.deepEqual(invalidFields({ fallbackPort: 65534 }), [])
+  assert.deepEqual(invalidFields({ portProtocol: 'ftp' }), ['portProtocol'])
+})
+
+test('loads existing CFST parameters without the retired candidate source settings', () => {
+  assert.equal(defaultCfstSettings.candidateLimit, 256)
+  assert.equal(defaultCfstSettings.fallbackPort, null)
+  assert.equal(defaultCfstSettings.portProtocol, 'https')
+  assert.deepEqual(storedCfstSettingsSchema.parse({}), defaultCfstSettings)
+  assert.deepEqual(storedCfstSettingsSchema.parse({ tp: 8443 }), {
+    ...defaultCfstSettings,
+    fallbackPort: 8443,
+  })
+  assert.deepEqual(
+    storedCfstSettingsSchema.parse({ tp: 443, fallbackPort: null }),
+    defaultCfstSettings,
+  )
+  assert.deepEqual(storedCfstSettingsSchema.parse({ tp: 65535 }), defaultCfstSettings)
+  for (const value of [null, NaN, 0, 2.5, 1025]) {
+    assert.deepEqual(invalidFields({ candidateLimit: value }), ['candidateLimit'])
+  }
+  assert.deepEqual(invalidFields({ candidateLimit: 1024 }), [])
+  const customLimit = { ...defaultCfstSettings, candidateLimit: 512 }
+  assert.deepEqual(
+    storedCfstSettingsSchema.parse(JSON.parse(toSavedCfstSettings(customLimit))),
+    customLimit,
+  )
+  assert.equal(Object.hasOwn(toProbeSettings(customLimit), 'candidateLimit'), false)
+  for (const source of ['official', 'custom']) {
+    const values = storedCfstSettingsSchema.parse({
+      source,
+      candidateCount: 128,
+      ipv6: true,
+      n: 42,
+    })
+    const expected = { ...defaultCfstSettings, n: 42 }
+    assert.deepEqual(values, expected)
+    assert.deepEqual(JSON.parse(toSavedCfstSettings(values)), expected)
+  }
 })
 
 test('serializes enabled settings in the string format expected by Rust', () => {
@@ -58,6 +102,8 @@ test('serializes enabled settings in the string format expected by Rust', () => 
       ...defaultCfstSettings,
       mode: 'http',
       download: true,
+      fallbackPort: 8443,
+      portProtocol: 'http',
       url: ' https://example.com/test ',
       cfcolo: ' HKG,NRT ',
       'httping-code': 204,

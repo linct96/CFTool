@@ -1,15 +1,17 @@
 const bestCF = 'https://bestcf.pages.dev'
 const edgeTunnel = 'https://raw.githubusercontent.com/cmliu/cmliu/main'
+const edgeTunnelOfficial = 'https://api.check.proxyip.cmliussss.net'
+const ipverse = 'https://raw.githubusercontent.com/ipverse/asn-ip/master/as'
 
 export const ipLibraries = [
-  { name: 'BestCF · WeTest IPv4', url: `${bestCF}/wetest/ipv4.txt`, format: 'ip' },
-  { name: 'BestCF · UOUIN 三网', url: `${bestCF}/uouin/all.txt`, format: 'ip' },
-  { name: 'BestCF · CFYes IPv4', url: `${bestCF}/cfyes/ipv4.txt`, format: 'ip' },
-  { name: 'BestCF · CFYes IPv6', url: `${bestCF}/cfyes/ipv6.txt`, format: 'ip' },
-  { name: 'edgetunnel · Cloudflare', url: `${edgeTunnel}/CF-CIDR.txt`, format: 'cidr' },
-  { name: 'edgetunnel · 电信', url: `${edgeTunnel}/CF-CIDR/ct.txt`, format: 'cidr' },
-  { name: 'edgetunnel · 联通', url: `${edgeTunnel}/CF-CIDR/cu.txt`, format: 'cidr' },
-  { name: 'edgetunnel · 移动', url: `${edgeTunnel}/CF-CIDR/cmcc.txt`, format: 'cidr' },
+  { name: 'CF官方列表v4', url: `${edgeTunnelOfficial}/ips-v4`, format: 'cidr' },
+  { name: 'CF官方列表v6', url: `${edgeTunnelOfficial}/ips-v6`, format: 'cidr' },
+  { name: 'CM优选列表v4', url: `${edgeTunnel}/CF-CIDR.txt`, format: 'cidr' },
+  { name: 'AS13335列表v4', url: `${ipverse}/13335/ipv4-aggregated.txt`, format: 'cidr' },
+  { name: 'AS13335列表v6', url: `${ipverse}/13335/ipv6-aggregated.txt`, format: 'cidr' },
+  { name: 'AS209242列表v4', url: `${ipverse}/209242/ipv4-aggregated.txt`, format: 'cidr' },
+  { name: 'AS209242列表v6', url: `${ipverse}/209242/ipv6-aggregated.txt`, format: 'cidr' },
+  { name: '天诚-新加坡', url: `${bestCF}/tiancheng/sg.txt`, format: 'ip' },
 ] as const
 
 type Library = (typeof ipLibraries)[number]
@@ -24,8 +26,7 @@ function ipv4Octets(ip: string) {
   if (octets.every((octet) => octet <= 255)) return octets
 }
 
-function ipEndpoint(line: string) {
-  const entry = withoutComment(line)
+function parseIpEndpoint(entry: string) {
   const match = /^(\d+\.\d+\.\d+\.\d+|\[[\da-f:.]+\])(?::(\d{1,5}))?$/i.exec(entry)
   const host =
     match?.[1] ?? (entry.includes(':') && /^[\da-f:.]+$/i.test(entry) ? `[${entry}]` : '')
@@ -34,57 +35,114 @@ function ipEndpoint(line: string) {
 
   if (!host.startsWith('[')) {
     if (!ipv4Octets(host)) return
-    return port ? `${host}:${Number(port)}` : host
+    return { address: host, port: port ? Number(port) : undefined }
   }
 
   try {
-    const normalized = new URL(`http://${host}`).hostname
-    return port ? `${normalized}:${Number(port)}` : normalized.slice(1, -1)
+    const address = new URL(`http://${host}`).hostname.slice(1, -1)
+    return { address, port: port ? Number(port) : undefined }
   } catch {
     return
   }
 }
 
-const sampleSize = 128
+function parseCidr(cidr: string) {
+  const ipv6 = cidr.includes(':')
+  const match = /^(\S+)\/(\d+)$/.exec(cidr)
+  if (!match) return
+  let [, address] = match
+  const prefix = Number(match[2])
+  const bits = ipv6 ? 128 : 32
+  if (prefix < 1 || prefix > bits) return
 
-function sampleCidr(lines: string[]) {
-  const ranges = new Map<number, number>()
-  for (const line of lines) {
-    const match = /^(\S+)\/(\d{1,2})$/.exec(withoutComment(line))
-    if (!match) continue
-    const octets = ipv4Octets(match[1])
-    const prefix = Number(match[2])
-    if (!octets || prefix < 1 || prefix > 32) continue
-    const size = 2 ** (32 - prefix)
-    const ip = octets.reduce((value, octet) => value * 256 + octet, 0)
-    const base = Math.floor(ip / size) * size
-    ranges.set(base, Math.max(ranges.get(base) ?? 0, size))
-    if (ranges.size === sampleSize) break
+  if (ipv6) {
+    if (!/^[\da-f:.]+$/i.test(address)) return
+    try {
+      address = new URL(`http://[${address}]`).hostname.slice(1, -1)
+    } catch {
+      return
+    }
+  } else if (!ipv4Octets(address)) {
+    return
   }
 
-  return [...ranges].flatMap(([base, size], index) => {
-    const share = Math.floor(sampleSize / ranges.size) + Number(index < sampleSize % ranges.size)
-    const count = Math.min(size, share)
-    return Array.from({ length: count }, (_, i) => {
-      const ip = base + Math.floor(((i + 1) * size) / (count + 1))
-      return [24, 16, 8, 0].map((shift) => (ip >>> shift) & 255).join('.')
-    })
+  let groups = address.split('.')
+  if (ipv6) {
+    const [head, tail] = address.split('::')
+    groups = head ? head.split(':') : []
+    if (address.includes('::')) {
+      const end = tail ? tail.split(':') : []
+      groups = [...groups, ...Array<string>(8 - groups.length - end.length).fill('0'), ...end]
+    }
+  }
+  const start = groups.reduce(
+    (value, group) => (value << (ipv6 ? 16n : 8n)) | BigInt(ipv6 ? `0x${group}` : group),
+    0n,
+  )
+  const size = 1n << BigInt(bits - prefix)
+  return { start: start - (start % size), size, ipv6 }
+}
+
+export type IpListSummary = {
+  total: number
+  ips: number
+  cidrs: number
+  subscriptions: number
+}
+
+export function summarizeIpList(text: string): IpListSummary {
+  let total = 0
+  let ips = 0
+  let cidrs = 0
+  let subscriptions = 0
+
+  for (const line of text.split('\n')) {
+    const entry = withoutComment(line)
+    if (!entry) continue
+    total += 1
+    if (/^https:\/\//i.test(entry)) {
+      subscriptions += 1
+    } else if (parseCidr(entry)) {
+      cidrs += 1
+    } else if (parseIpEndpoint(entry)) {
+      ips += 1
+    }
+  }
+
+  return { total, ips, cidrs, subscriptions }
+}
+
+export function countCoveredIps(lines: string[]) {
+  const ranges = lines.flatMap((line) => {
+    const entry = withoutComment(line)
+    const endpoint = parseIpEndpoint(entry)
+    const range = parseCidr(
+      endpoint ? `${endpoint.address}/${endpoint.address.includes(':') ? 128 : 32}` : entry,
+    )
+    return range ? [range] : []
   })
+
+  let count = 0n
+  for (const ipv6 of [false, true]) {
+    let coveredUntil = 0n
+    const ordered = ranges
+      .filter((range) => range.ipv6 === ipv6)
+      .sort((a, b) => (a.start < b.start ? -1 : Number(a.start > b.start)))
+    for (const { start, size } of ordered) {
+      const end = start + size
+      if (end <= coveredUntil) continue
+      count += end - (start > coveredUntil ? start : coveredUntil)
+      coveredUntil = end
+    }
+  }
+  return count
 }
 
 export function parseCidrLibrary(text: string) {
-  return [...new Set(sampleCidr(text.split('\n')))]
-}
-
-export function parseIpv6CidrLibrary(ipv6: string) {
-  const candidates = new Set<string>()
-  // shortcut: take one host per bundled /32 or /48 IPv6 network; expand if the bundled format changes.
-  for (const line of ipv6.split('\n')) {
-    const network = /^([\da-f:]+::)\/(?:32|48)$/i.exec(withoutComment(line))?.[1]
-    const host = network && ipEndpoint(`${network}1`)
-    if (host) candidates.add(host)
-  }
-  return [...candidates]
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => parseCidr(withoutComment(line)))
 }
 
 function remark(line: string) {
@@ -95,15 +153,20 @@ function remark(line: string) {
 export function appendIpEntries(value: string, entries: string[]) {
   const seen = new Map<string, Set<string>>()
   function add(line: string) {
-    const endpoint = ipEndpoint(line)
-    if (!endpoint) return false
+    const entry = withoutComment(line)
+    const cidr = parseCidr(entry)
+    const endpoint = cidr ? undefined : parseIpEndpoint(entry)
+    const key = cidr
+      ? `${cidr.ipv6}:${cidr.start}/${cidr.size}`
+      : endpoint && `${endpoint.address}/${endpoint.port ?? ''}`
+    if (!key) return false
     const note = remark(line)
-    const notes = seen.get(endpoint)
+    const notes = seen.get(key)
     if (notes) {
       if (!note || notes.has(note)) return false
       notes.add(note)
     } else {
-      seen.set(endpoint, new Set([note]))
+      seen.set(key, new Set([note]))
     }
     return true
   }
@@ -112,26 +175,6 @@ export function appendIpEntries(value: string, entries: string[]) {
   if (!added.length) return value
   const separator = value && !value.endsWith('\n') ? '\n' : ''
   return value + separator + added.join('\n')
-}
-
-// shortcut: infer regions only for known colo codes; add observed codes as needed.
-const coloRegions = new Map([
-  ['HKG', '香港'],
-  ['TPE', '台湾'],
-  ['NRT', '日本'],
-  ['KIX', '日本'],
-  ['ICN', '韩国'],
-  ['SIN', '新加坡'],
-  ['LHR', '英国'],
-  ['FRA', '德国'],
-  ['CDG', '法国'],
-  ['LAX', '美国'],
-  ['SJC', '美国'],
-  ['SFO', '美国'],
-  ['SEA', '美国'],
-])
-export function formatColo(colo: string) {
-  return `${colo}/${coloRegions.get(colo) ?? '—'}`
 }
 
 export async function fetchIpLibrary(library: Library) {

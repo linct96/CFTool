@@ -486,7 +486,7 @@ pub async fn engine_update(
                 let state = app.state::<ProbeState>();
                 let _guard = state
                     .engine_files
-                    .try_lock()
+                    .try_write()
                     .map_err(|_| "测速或组件更新正在运行，请稍后重试")?;
                 if let Action::Install = action {
                     let expected = expected.as_deref().ok_or("请先检查更新")?;

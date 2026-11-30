@@ -117,8 +117,8 @@ pub(super) fn route_warning(ips: &BTreeSet<IpAddr>, control: &Control) -> Result
     Ok(incomplete.then(|| UNKNOWN.into()))
 }
 
-pub(super) fn subscription_route_warning(control: &Control) -> Result<Option<String>> {
-    const UNKNOWN: &str = "无法确认订阅候选 IP 是否会经过 TUN/VPN。";
+pub(super) fn unresolved_route_warning(control: &Control) -> Result<Option<String>> {
+    const UNKNOWN: &str = "无法确认待解析的入口是否会经过 TUN/VPN。";
     let Some(tunnels) = read_tunnels(control)? else {
         return Ok(Some(UNKNOWN.into()));
     };
@@ -130,7 +130,7 @@ pub(super) fn subscription_route_warning(control: &Control) -> Result<Option<Str
         if let Some(routes) = routes {
             if let Some(dev) = subscription_tunnel(&routes, &tunnels) {
                 return Ok(Some(format!(
-                    "系统存在经过 {dev} 的 TUN/VPN 路由，订阅中的候选 IP 可能经过隧道。"
+                    "系统存在经过 {dev} 的 TUN/VPN 路由，待解析的入口 可能经过隧道。"
                 )));
             }
         } else {
@@ -172,6 +172,6 @@ mod tests {
         let control = Control::default();
         control.cancel();
         assert!(route_warning(&BTreeSet::from(["127.0.0.1".parse().unwrap()]), &control).is_err());
-        assert!(subscription_route_warning(&control).is_err());
+        assert!(unresolved_route_warning(&control).is_err());
     }
 }

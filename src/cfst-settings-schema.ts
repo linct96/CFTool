@@ -1,12 +1,17 @@
 import { z } from 'zod'
 
 export const defaultCfstUrl = 'https://cf.xiu2.xyz/url'
+export const candidateLimitBounds = { min: 1, max: 1024 } as const
+export const fallbackPortBounds = { min: 1, max: 65534 } as const
+const fixedPortSchema = z.number().int().min(fallbackPortBounds.min).max(fallbackPortBounds.max)
 
 const numericDraft = z.union([z.number(), z.null(), z.nan()])
 const draftSchema = z.object({
+  candidateLimit: numericDraft,
+  fallbackPort: numericDraft,
+  portProtocol: z.enum(['http', 'https']),
   mode: z.enum(['tcp', 'http']),
   download: z.boolean(),
-  tp: numericDraft,
   n: numericDraft,
   t: numericDraft,
   'httping-code': numericDraft,
@@ -23,9 +28,11 @@ const draftSchema = z.object({
 export type CfstSettingsDraft = z.infer<typeof draftSchema>
 
 export const defaultCfstSettings = {
+  candidateLimit: 256,
+  fallbackPort: null,
+  portProtocol: 'https',
   mode: 'tcp',
   download: false,
-  tp: null,
   n: 200,
   t: 4,
   'httping-code': null,
@@ -40,7 +47,6 @@ export const defaultCfstSettings = {
 } satisfies CfstSettingsDraft
 
 export const numberSettings = {
-  tp: { min: 1, max: 65535, step: 1 },
   n: { min: 1, max: 1000, step: 1 },
   t: { min: 1, max: 100, step: 1 },
   'httping-code': { min: 100, max: 599, step: 1 },
@@ -78,9 +84,16 @@ function isCfstUrl(value: string) {
 const numericKeys = Object.keys(numberSettings) as NumberSetting[]
 
 export const cfstSettingsSchema = draftSchema.superRefine((values, context) => {
-  function issue(key: OptionalSetting, message: string) {
+  function issue(key: OptionalSetting | 'candidateLimit' | 'fallbackPort', message: string) {
     context.addIssue({ code: 'custom', path: [key], message })
   }
+
+  const { min: minLimit, max: maxLimit } = candidateLimitBounds
+  const limit = values.candidateLimit
+  if (limit === null || !Number.isInteger(limit) || limit < minLimit || limit > maxLimit)
+    issue('candidateLimit', `请输入 ${minLimit}–${maxLimit} 之间的整数。`)
+  if (values.fallbackPort !== null && !fixedPortSchema.safeParse(values.fallbackPort).success)
+    issue('fallbackPort', `请输入 ${fallbackPortBounds.min}–${fallbackPortBounds.max} 之间的整数。`)
 
   for (const key of numericKeys) {
     const value = values[key]
@@ -108,15 +121,27 @@ export const cfstSettingsSchema = draftSchema.superRefine((values, context) => {
 })
 
 export const storedCfstSettingsSchema = draftSchema
+  .extend({ tp: z.unknown() })
   .partial()
-  .transform((values) => ({ ...defaultCfstSettings, ...values }))
+  .transform(({ tp, ...values }) => ({
+    ...defaultCfstSettings,
+    ...values,
+    fallbackPort:
+      values.fallbackPort === undefined
+        ? (fixedPortSchema.safeParse(tp).data ?? null)
+        : values.fallbackPort,
+  }))
   .pipe(cfstSettingsSchema)
 
 export function toSavedCfstSettings(values: CfstSettingsDraft) {
   if (!cfstSettingsSchema.safeParse(values).success) return null
 
   // Keep valid inactive settings, but never persist invalid drafts from disabled fields.
-  const allFields = cfstSettingsSchema.safeParse({ ...values, mode: 'http', download: true })
+  const allFields = cfstSettingsSchema.safeParse({
+    ...values,
+    mode: 'http',
+    download: true,
+  })
   if (allFields.success) return JSON.stringify(values)
   const invalidFields = new Set(allFields.error.issues.map(({ path }) => path[0]))
   return JSON.stringify(values, (key, value: unknown) =>

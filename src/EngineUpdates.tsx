@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core'
+import type { EngineStatus as Status } from '@/desktop/contract'
+import { api } from '@/desktop/api'
 import { RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -11,13 +12,6 @@ type Engine = (typeof engineIds)[number]
 type InspectAction = 'status' | 'check'
 type ChangeAction = 'install' | 'restore'
 type Action = InspectAction | ChangeAction
-type Status = {
-  current: string
-  downloaded: boolean
-  hasDownload: boolean
-  latest: string | null
-  updateAvailable: boolean
-}
 
 const busyLabels = {
   status: '读取版本…',
@@ -43,7 +37,7 @@ export function EngineUpdates({
   const [errors, setErrors] = useState<Partial<Record<Engine, string>>>({})
 
   const load = useCallback(async (engine: Engine, action: Action, expected?: string) => {
-    const status = await invoke<Status>('engine_update', { engine, action, expected })
+    const status = await api.engine_update({ engine, action, expected })
     setStatuses((previous) => ({ ...previous, [engine]: status }))
   }, [])
 
@@ -89,6 +83,7 @@ export function EngineUpdates({
     }
   }
 
+  if (!active) return null
   const canUpdate = import.meta.env.TAURI_ENV_PLATFORM !== 'linux'
   const disabled = !desktop || running || Boolean(busy)
 

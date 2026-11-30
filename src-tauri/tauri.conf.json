@@ -23,7 +23,7 @@
     "security": {
       "csp": {
         "default-src": "'self'",
-        "connect-src": "ipc: http://ipc.localhost https://bestcf.pages.dev/wetest/ipv4.txt https://bestcf.pages.dev/uouin/all.txt https://bestcf.pages.dev/cfyes/ipv4.txt https://bestcf.pages.dev/cfyes/ipv6.txt https://raw.githubusercontent.com/cmliu/cmliu/main/CF-CIDR.txt https://raw.githubusercontent.com/cmliu/cmliu/main/CF-CIDR/ct.txt https://raw.githubusercontent.com/cmliu/cmliu/main/CF-CIDR/cu.txt https://raw.githubusercontent.com/cmliu/cmliu/main/CF-CIDR/cmcc.txt",
+        "connect-src": "ipc: http://ipc.localhost https://api.check.proxyip.cmliussss.net/ips-v4 https://api.check.proxyip.cmliussss.net/ips-v6 https://raw.githubusercontent.com/ipverse/asn-ip/master/as/13335/ipv4-aggregated.txt https://raw.githubusercontent.com/ipverse/asn-ip/master/as/13335/ipv6-aggregated.txt https://raw.githubusercontent.com/ipverse/asn-ip/master/as/209242/ipv4-aggregated.txt https://raw.githubusercontent.com/ipverse/asn-ip/master/as/209242/ipv6-aggregated.txt https://bestcf.pages.dev/tiancheng/sg.txt https://raw.githubusercontent.com/cmliu/cmliu/main/CF-CIDR.txt",
         "style-src": "'self'",
         "img-src": "'self'"
       }

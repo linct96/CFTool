@@ -174,8 +174,7 @@ export function CfstSettings({ form }: { form: CfstSettingsForm }) {
                 </Field>
               )}
             </form.Field>
-            {numberField('tp', '默认端口', '节点端口或 443')}
-            {numberField('n', '并发线程数')}
+            {numberField('n', '并发线程上限')}
             {numberField('t', '每 IP 测试次数')}
             <div className="cfst-url-field col-span-full">
               {textField('url', 'HTTPing / 下载测速 URL', defaultCfstUrl)}

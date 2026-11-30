@@ -1,17 +1,17 @@
 import { revalidateLogic, useForm, useStore } from '@tanstack/react-form'
-import { invoke } from '@tauri-apps/api/core'
+import { createWriter } from '@/write-queue'
+import { api } from '@/desktop/api'
 import { useEffect, useRef, useState } from 'react'
 import {
   cfstSettingsSchema,
   defaultCfstSettings,
   storedCfstSettingsSchema,
-  toProbeSettings,
   toSavedCfstSettings,
 } from './cfst-settings-schema'
 import type { CfstSettingsDraft } from './cfst-settings-schema'
 
 type SubmitProbe = {
-  start: (settings: Record<string, string>) => Promise<void>
+  start: (values: CfstSettingsDraft) => Promise<void>
   invalid: () => void
 }
 
@@ -26,11 +26,14 @@ export function useCfstSettingsForm(desktop: boolean) {
     onSubmitMeta: undefined as SubmitProbe | undefined,
     validationLogic: revalidateLogic({ mode: 'change', modeAfterSubmission: 'change' }),
     validators: { onDynamic: cfstSettingsSchema },
-    onSubmit: ({ value, meta }) => meta.start(toProbeSettings(value)),
+    onSubmit: ({ value, meta }) => {
+      void meta.start(value)
+    },
     onSubmitInvalid: ({ meta }) => meta.invalid(),
   })
   const [status, setStatus] = useState<StorageStatus>({ state: desktop ? 'loading' : 'ready' })
   const [loadAttempt, setLoadAttempt] = useState(0)
+  const [writer] = useState(() => createWriter((settings) => api.save_cfst_settings({ settings })))
   const saved = useRef<string | null>(null)
   const snapshot = useStore(form.store, (state) =>
     desktop ? toSavedCfstSettings(state.values) : null,
@@ -39,12 +42,14 @@ export function useCfstSettingsForm(desktop: boolean) {
   useEffect(() => {
     if (!desktop) return
     let cancelled = false
-    void invoke<unknown>('load_cfst_settings')
+    void api
+      .load_cfst_settings()
       .then((stored) => {
         if (cancelled) return
         const parsed = storedCfstSettingsSchema.safeParse(stored ?? {})
         if (!parsed.success) throw new Error('config.json 中的 CFST 参数无效')
         saved.current = toSavedCfstSettings(parsed.data)
+        if (saved.current !== null) writer.seed(saved.current)
         form.reset(parsed.data, { keepDefaultValues: true })
         setStatus({ state: 'ready' })
       })
@@ -54,20 +59,20 @@ export function useCfstSettingsForm(desktop: boolean) {
     return () => {
       cancelled = true
     }
-  }, [desktop, form, loadAttempt])
+  }, [desktop, form, loadAttempt, writer])
 
   useEffect(() => {
     if (status.state !== 'ready' || snapshot === null || snapshot === saved.current) return
     // Keep writes serial; after completion the effect sees the latest form snapshot.
     setStatus({ state: 'saving' })
-    void invoke('save_cfst_settings', { settings: snapshot }).then(
+    void writer.save(snapshot).then(
       () => {
         saved.current = snapshot
         setStatus({ state: 'ready' })
       },
       (err: unknown) => setStatus({ state: 'save-error', message: String(err) }),
     )
-  }, [snapshot, status.state])
+  }, [snapshot, status.state, writer])
 
   function retry() {
     if (status.state === 'load-error') {
@@ -78,7 +83,13 @@ export function useCfstSettingsForm(desktop: boolean) {
     }
   }
 
-  return { form, status, retry, invalidDraft: desktop && snapshot === null }
+  async function flush() {
+    if (!desktop || status.state === 'loading' || status.state === 'load-error') return
+    const value = toSavedCfstSettings(form.state.values)
+    if (value === null) await writer.flush()
+    else await writer.save(value)
+  }
+  return { form, status, retry, flush, invalidDraft: desktop && snapshot === null }
 }
 
 export type CfstSettingsController = ReturnType<typeof useCfstSettingsForm>
