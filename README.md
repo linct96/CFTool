@@ -49,19 +49,25 @@ Linux 上，手填 IP 使用 `ip route get` 查询实际出口；订阅下载前
 ## 当前范围
 
 - `src/App.tsx`：左侧导航切换「优选」和「设置」，切页不会清空输入或中断测速。
-- `src/SettingsPage.tsx`：「设置」页左侧二级菜单切换「CFST 参数」和「依赖工具」，右侧展示对应详情。
-- `src/ProbePage.tsx`：「优选」页填入 IP（每行一个，可带端口），即可在桌面应用中运行 CFST。VLESS 节点可选；留空不启动 Xray，填入则对每个节点追加最多 10 个候选 IP 的复测，支持带 `ech` 参数的 edgetunnel VLESS + WebSocket + TLS 分享链接。两个输入框明文显示。VLESS 节点编辑后会自动保存到 `~/Library/Application Support/com.cfspeed.desktop/nodes.txt`（仅当前用户可读写），重启时自动恢复，包括清空后的状态。
-- 本次会话中完成并保存一轮有结果的纯 CFST 测速后，保持 IP 列表和 CFST 参数不变，开启「Xray 复测」即可「追加测速」。追加仅复用原结果的前 10 个入口，不重跑 CFST 或重新拉取订阅；Xray 的计划及结果写回同一条历史，保留原编号和 CFST 结果。追加暂停或中断后，可从该记录继续只测剩余线路。
-- 桌面 Xray 复测只启动一个进程，按实际待测线路数 `N` 自动分组，并发数为 `min(4, max(1, floor(N / 3)))`（无候选时不启动）。各组在不同本地端口并行，组内按顺序轮转 3 轮，每轮每条线路做一次 HTTPS 204 探测；只有一条线路时，两次探测间至少等待 1 秒。不测下载速度。
-- IP 列表的手动编辑和有效导入都会自动保存到 `~/Library/Application Support/com.cfspeed.desktop/ip-list.txt`（仅当前用户可读写）。重启时恢复完整文本，清空也会保存；只有尚无本地文件时才从随应用附带的 `src/assets/ip.txt` 和 `src/assets/ipv6.txt` 离线抽取 IPv4 / IPv6 候选。读取或保存失败会提示重试。
+- `src/SettingsPage.tsx`：「设置」页包含「常规」「Xray 参数」「CFST 参数」和「依赖工具」。「常规」可切换跟随系统、浅色或深色模式，并独立选择两种模式的配色预设；选择即时生效并保存在本地。
+- `src/CfstPage.tsx`：在「自定义列表」填写候选 IP 后，点击工具栏的「开始初筛」进行 CFST 测速。
+- `src/XrayPage.tsx`：在「Xray 测速输入」填写待测目标和 VLESS 节点。VLESS 节点支持带 `ech` 参数的 edgetunnel VLESS + WebSocket + TLS 分享链接，输入框失焦时自动保存到 `~/Library/Application Support/com.cfspeed.desktop/nodes.txt`（仅当前用户可读写），重启时自动恢复，包括清空后的状态。
+- CFST 初筛完成后，当前结果和历史回放都可对单个 `IP:端口` 执行「重测延迟」或「重测下载」。「重测延迟」不测下载；「重测下载」即使首轮没开启下载也可用，只更新下载速度。两者沿用原记录的其他参数，结果写回同一条历史；取消、失败或未通过时保留旧成绩。
+- CFST 测速完成后，可以在操作列点击「Xray 测速」测试单行，也可以勾选多行后批量测速。两者都使用已配置的节点。同一 `IP:端口` 的每个 VLESS 节点各占一行，按原 CFST 排序相邻显示；未追加 Xray 的入口仍各占一行。追加时不重跑 CFST 或重新拉取订阅。同一轮可多次追加或批量重测 Xray，计划和结果写回同一条历史，未勾选的结果保留；暂停或中断后可续测。单行「重测 Xray」也写回同一条历史，只更新对应节点和入口。
+- Xray 批量测速在同一个进程内并行。Xray 结果页逐行点击「重测 Xray」也可并行，每行可独立取消，只更新原历史中对应节点和入口的成绩。两种方式均使用 Xray 参数中的并发上限（默认 4），不会同时运行。测速完成后，可从当前结果或历史回放删除单条「节点 + 目标」结果，删除会写回原历史，不改待测目标列表或收藏。Xray 测量连通性和延迟，不测下载速度。
+- CFST 每次新开测都使用「自定义列表」：手填 IP 或 CIDR 网段、从 IP 库导入，或填写 HTTPS 订阅链接。列表为空时不能开测；历史续测与重测沿用原候选。
+- 自定义 IP 列表在输入框失焦时保存，导入或清空时立即保存。列表存放于 `~/Library/Application Support/com.cfspeed.desktop/ip-list.txt`（仅当前用户可读写）。读取或保存失败会提示重试。
 - IP 列表也可每行填写一个 HTTPS 订阅链接，与手填 IP 混用。仅在开始测速时拉取，原链接仍保存在本地，返回内容不会写回列表。订阅必须是 UTF-8 纯文本，每行一个公网 IPv4/IPv6 地址（可带端口和 `#` 备注）；不能嵌套订阅或使用 CIDR。链接不跟随重定向，应填写最终地址；最多同时填写 8 个不同链接，每个响应限 128 KiB / 1024 条。下载或格式错误会提示所在行并停止本轮测速。
-- `src/ip-library.ts`：内置 [BestCF 优选 IP](https://bestcf.pages.dev/#yxip) 和 [edgetunnel](https://github.com/cmliu/edgetunnel) 使用的 [Cloudflare / 三网 CIDR 库](https://github.com/cmliu/cmliu)。可离线导入「Cloudflare IPv4」或「Cloudflare IPv6」，远程来源只在点击导入时拉取；纯文本与测速时展开订阅共用解析规则，导入会保存具体地址及 `#` 后的完整备注。不同备注可以对应同一个 IP 和端口，但测速只测一次。测速结果和历史回放在「IP / 端口」后按「机房/国家」显示 CFST 实测结果（如 `NRT/日本`），未知地区显示 `机房码/—`，未返回机房时显示 `—`。「备注」列直接显示 `#` 后的原备注。CIDR 每次导入最多抽取 128 个 IPv4 地址。
-- `src/CfstSettings.tsx`：「设置」页的 CFST 参数用于下一次测速。桌面版会将有效修改自动保存到 `~/Library/Application Support/com.cfspeed.desktop/config.json` 的 `cfst` 字段，重启自动恢复。前端用 TanStack Form 和 Zod 校验并就地显示错误；启用 HTTPing 或下载测速时，自定义地址必须为不含账号密码的 HTTP / HTTPS URL，留空使用默认地址。没填默认端口时，纯 CFST 用 443；复测模式跟随节点端口。IP 行上显式填写的端口始终优先。
+- 「优选域名」可混填 `域名[:端口][#备注]` 与 HTTPS 纯文本订阅链接（如 [BestCF 迷你版](https://bestcf.pages.dev/domain/mini.txt)）。新一轮测速时下载订阅，跳过其中的 IP 行，保留域名的端口与备注，只与 VLESS 节点搭配跑 Xray。暂停后从历史继续时沿用已解析的域名，不重新下载。
+- `src/ip-library.ts`：包含与 [EdgeTunnel 在线优选面板](https://edt-pages.github.io/admin) 同名同源的 7 个 IP 库（CF 官方、CM 优选及 AS13335 / AS209242），以及「天诚-新加坡」。自定义列表的 IP 库只在点击导入时拉取；IP 源导入保存具体地址及 `#` 后的完整备注，CIDR 源导入原样保存有效网段。不同备注可以对应同一个 IP 和端口，但测速只测一次。测速结果和历史回放的「机房」列仅显示 CFST 实测机房代号（如 `NRT`），未返回机房时显示 `—`。新开测时按实际 IP 与端口去重，优先保留列表中的具体 IP，再从 CIDR 和订阅补齐。可在「自定义列表 → 高级设置」调整每轮候选 IP 上限（默认 256，范围 1–1024），不改写原列表。
+- `src/CfstSettings.tsx`：「设置」页的 CFST 参数用于下一次通过输入抽屉发起的测速。桌面版会将有效修改自动保存到 `~/Library/Application Support/com.cfspeed.desktop/config.json` 的 `cfst` 字段，重启自动恢复。前端用 TanStack Form 和 Zod 校验并就地显示错误；启用 HTTPing 或下载测速时，自定义地址必须为不含账号密码的 HTTP / HTTPS URL，留空使用默认地址。「自定义列表 → 高级设置」可为未带端口的候选指定自定义端口；留空则为每个 IP 独立从所选 HTTP / HTTPS 端口池抽取（默认 HTTPS）。显式端口优先；CFST 按实际端口分批，历史续测使用原端口。端口池不改变测速 URL；使用 HTTPing 或下载测速时请选用与待测端口协议相符的 URL。Xray 直接使用所勾选入口的端口。
+- 关闭主窗口或正常退出时会先提交输入并等待本地写入；失败时可返回编辑、重试或明确放弃后退出。无效的 CFST 参数不会覆盖上次有效配置。强制终止进程不经过该流程。
+- 从测速结果加入收藏时保留节点指纹，单行重测不会按同名节点或显示序号替换原线路。旧收藏缺少指纹时仍可查看；选中入口重新执行 Xray 测速即可按当前节点重新建立关联。
 - `src/styles.css`：界面主题 token；`components.json` 固定 shadcn/ui 预设。
 - `src-tauri/`：Rust 后端打包并调用 CFST 和 Xray，使用固定 IPC 启动、确认或取消测速，不开放通用 shell 权限。点击开始测速后，先校验候选 IP 和订阅链接，再检查 TUN/VPN 路由与代理设置。检测到风险或无法确认时，须确认后才创建任务、拉取订阅并启动 CFST。仅有订阅链接时，开测前通过本机路由表判断隧道风险，不提前下载订阅。候选列表校验完成后才写入可续测的历史。候选 IP 文件和 Xray 配置只在临时目录使用。
 - macOS 上，「依赖工具」首次打开只读取本地版本和 3 天内的检查缓存。点击「检查更新」会检查 CFST 和 Xray 的官方 GitHub 稳定版，并复用 60 秒内的成功结果；缓存保存在 `~/Library/Application Support/com.cfspeed.desktop/cache/`，可跨重启保留。有新版时点击版本按钮会重新核对 GitHub 发布信息并下载 macOS ARM64 发布包，校验 SHA-256、架构和版本后安装到 `~/Library/Application Support/com.cfspeed.desktop/engines/`，不改写 `.app`。下一轮测速自动使用比内置版更新的已下载版本；可点击「恢复内置版本」删除对应下载。测速过程中不能安装或恢复组件。
-- 「测速历史 → 查看」在「优选」主界面回放原结果，可返回当前结果。每轮在 `~/Library/Application Support/com.cfspeed.desktop/history/` 中保存一个版本化 JSON，记录当时的生效参数、已展开的候选、任务状态和结果。CFST 原生 CSV 只作临时输入。已完成记录可单行重测，临时结果不会覆盖历史。旧 CSV 历史不会加载或迁移。
-- 暂停或中断后，从历史选择「继续测速」，沿用原计划，只执行未保存为完成的任务。仅测延迟时首批大小取 CFST 并发数，后续按实测耗时向约 10 秒一批调整；启用下载时，同一分组和实际端口仍一次跑完。Xray 按节点与入口保存完整复测结果。历史只保存节点配置指纹，不保存 VLESS 链接或凭据；缺少原节点时，需先恢复本地节点配置。
+- 「测速历史 → 查看」在「优选」主界面回放原结果，可返回当前结果。每轮在 `~/Library/Application Support/com.cfspeed.desktop/history/` 中保存一个版本化 JSON，记录当时的生效参数、已展开的候选、任务状态和结果。CFST 原生 CSV 只作临时输入。已完成记录可单行重测并覆盖对应的历史结果。旧 CSV 历史不会加载或迁移。
+- 暂停或中断后，从历史选择「继续测速」，沿用原计划，只执行未保存为完成的任务。CFST 按实际端口分组，每个端口的未完成候选一次跑完并保存结果。每次调用 CFST 的并发线程数取当前批次 IP 数和设定上限中的较小值。Xray 按节点与入口保存完整复测结果。节点列显示 VLESS 链接 `#` 后的名称，未命名时显示编号。历史保存节点名称和配置指纹，不保存 VLESS 链接或凭据；缺少原节点时，需先恢复本地节点配置。
 
 改名后仍沿用原应用标识 `com.cfspeed.desktop`，已有节点和组件无需搬迁。
 

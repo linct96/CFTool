@@ -38,7 +38,7 @@ Unlike CLI-only scripts or bloated proxy clients, CFTool pairs local CFST scanni
 - Must work comfortably at `920×600` default and down to `640×440` minimum without cramped split panes or awkward clipping, while respecting the macOS overlay traffic lights (`x: 16, y: 20`).
 - Must support both light and dark modes automatically following system appearance (`prefers-color-scheme`).
 - Copy discipline: zero filler, zero permanent business-rule prose; every visible label, badge, or feedback line must directly assist the current task, data reading, or next action.
-- Core flows to retain: IP list editing & HTTPS subscriptions, 8 built-in IP libraries (BestCF & edgetunnel), optional VLESS node list, TUN/VPN pre-probe route confirmation dialog, streaming progress & cancellation, unified CFST + Xray comparison table with original IP remarks, per-row temporary retest (`重测 IP` / `测·重测 Xray`), UTC probe history viewing & deletion, 14-field validated CFST parameter form with mode-dependent disabling, and CFST/Xray engine update check/install/restore.
+- Core flows to retain: IP list editing & HTTPS subscriptions, built-in IP libraries, optional VLESS node list, TUN/VPN pre-probe route confirmation dialog, streaming progress & cancellation, unified CFST + Xray comparison table with original IP remarks, single and bulk retests saved to the original history (`重测 IP` / `测·重测 Xray`), UTC probe history viewing & deletion, 14-field validated CFST parameter form with mode-dependent disabling, and CFST/Xray engine update check/install/restore.
 
 ## Product Principles
 
