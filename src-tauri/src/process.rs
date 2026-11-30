@@ -139,13 +139,25 @@ impl Running {
         }
     }
 
-    pub fn copy_stdout(&mut self, destination: &mut impl io::Write, limit: u64) -> Result<u64> {
+    pub fn copy_stdout(
+        mut self,
+        destination: &mut (impl Write + Send),
+        limit: u64,
+        control: &Control,
+        timeout: Duration,
+    ) -> Result<(ExitStatus, u64)> {
         let stdout = self.0.stdout.take().ok_or("子进程没有标准输出")?;
-        let bytes = io::copy(&mut stdout.take(limit + 1), destination)?;
-        if bytes > limit {
-            return Err("组件下载或解压大小超出限制".into());
-        }
-        Ok(bytes)
+        std::thread::scope(|scope| {
+            let copy = scope.spawn(move || io::copy(&mut stdout.take(limit + 1), destination));
+            let status = self.wait(control, Some(timeout));
+            // Reap the child before joining the reader so a stalled pipe cannot block quit.
+            drop(self);
+            let bytes = copy.join().map_err(|_| "无法读取子进程输出")??;
+            if bytes > limit {
+                return Err("组件下载或解压大小超出限制".into());
+            }
+            Ok((status?, bytes))
+        })
     }
 
     pub fn exchange(

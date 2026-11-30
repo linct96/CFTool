@@ -784,7 +784,13 @@ pub fn run() {
                 for run in active.iter() {
                     run.control.cancel();
                 }
-                drop(state.finished.wait_while(active, |runs| !runs.is_empty()));
+                drop(active);
+                app.state::<UpdateCache>().shutdown();
+                drop(
+                    state
+                        .finished
+                        .wait_while(state.active.lock().unwrap(), |runs| !runs.is_empty()),
+                );
             }
         });
 }

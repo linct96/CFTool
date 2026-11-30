@@ -11,7 +11,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Mutex,
+    sync::{Condvar, Mutex},
     time::Duration,
 };
 use tauri::{AppHandle, Manager, path::BaseDirectory};
@@ -58,18 +58,21 @@ impl Engine {
         }
     }
 
-    fn read_version(self, binary: &Path) -> Result<Version> {
+    fn read_version(self, binary: &Path, control: &Control) -> Result<Version> {
         // CFST's -v makes a network request; -h prints the version offline.
         let (arg, prefix) = match self {
             Self::Cfst => ("-h", "CloudflareSpeedTest "),
             Self::Xray => ("version", "Xray "),
         };
-        let control = Control::default();
-        let (status, output) =
-            Running::start(command(binary).arg(arg).stdout(Stdio::piped()), &control)?
-                .output(&control, Duration::from_secs(5))?;
+        let (status, output) = Running::start(
+            command(binary).arg(arg).stdout(Stdio::piped()),
+            control,
+        )?
+        .capture(64 * 1024, control, Duration::from_secs(5))?;
         if status.success()
-            && let Some(version) = output.lines().find_map(|line| line.strip_prefix(prefix))
+            && let Some(version) = std::str::from_utf8(&output)?
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
             && let Some(version) = version
                 .split_whitespace()
                 .next()
@@ -80,7 +83,7 @@ impl Engine {
         Err(format!("无法读取 {} 的版本", self.info().0).into())
     }
 
-    fn release(self) -> Result<Release> {
+    fn release(self, control: &Control) -> Result<Release> {
         let (_, _, repo, _) = self.info();
         let mut body = Vec::new();
         fetch(
@@ -88,6 +91,7 @@ impl Engine {
             false,
             &mut body,
             2 * 1024 * 1024,
+            control,
         )?;
         Release::parse(self, &body)
     }
@@ -167,14 +171,42 @@ impl CheckedVersion {
 pub struct UpdateCache {
     cfst: Mutex<Option<CheckedVersion>>,
     xray: Mutex<Option<CheckedVersion>>,
+    control: Control,
+    active: Mutex<usize>,
+    finished: Condvar,
+}
+
+impl UpdateCache {
+    fn begin(&self) -> Result<UpdateRun<'_>> {
+        let mut active = self.active.lock().unwrap();
+        self.control.check()?;
+        *active += 1;
+        Ok(UpdateRun(self))
+    }
+
+    pub fn shutdown(&self) {
+        let active = self.active.lock().unwrap();
+        self.control.cancel();
+        drop(self.finished.wait_while(active, |count| *count != 0));
+    }
+}
+
+struct UpdateRun<'a>(&'a UpdateCache);
+
+impl Drop for UpdateRun<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.finished.notify_all();
+    }
 }
 
 fn refresh_release(
     engine: Engine,
     cached: &mut Option<CheckedVersion>,
     path: Option<&Path>,
+    control: &Control,
 ) -> Result<Release> {
-    let release = engine.release()?;
+    let release = engine.release(control)?;
     let checked = CheckedVersion {
         version: release.version,
         checked_at: Utc::now().timestamp(),
@@ -225,10 +257,11 @@ impl Release {
 fn fetch(
     url: &str,
     allow_redirects: bool,
-    destination: &mut impl io::Write,
+    destination: &mut (impl io::Write + Send),
     limit: u64,
+    control: &Control,
 ) -> Result<u64> {
-    let control = Control::default();
+    let timeout = if allow_redirects { 120 } else { 15 };
     let mut curl = command("/usr/bin/curl");
     curl.args([
         "-q",
@@ -241,7 +274,7 @@ fn fetch(
         "--connect-timeout",
         "10",
         "--max-time",
-        if allow_redirects { "120" } else { "15" },
+        &timeout.to_string(),
         "--max-redirs",
         "3",
         "--user-agent",
@@ -250,12 +283,14 @@ fn fetch(
     if allow_redirects {
         curl.arg("--location");
     }
-    let mut child = Running::start(curl.arg(url).stdout(Stdio::piped()), &control)?;
-    let bytes = child.copy_stdout(destination, limit)?;
-    if !child
-        .wait(&control, Some(Duration::from_secs(2)))?
-        .success()
-    {
+    let (status, bytes) = Running::start(curl.arg(url).stdout(Stdio::piped()), control)?
+        .copy_stdout(
+            destination,
+            limit,
+            control,
+            Duration::from_secs(timeout + 2),
+        )?;
+    if !status.success() {
         return Err("无法从 GitHub 获取组件，请检查网络或稍后重试".into());
     }
     Ok(bytes)
@@ -300,10 +335,10 @@ impl Component {
         }
     }
 
-    fn current(&self, has_download: bool) -> Result<(Version, bool)> {
-        let bundled = self.engine.read_version(&self.bundled)?;
+    fn current(&self, has_download: bool, control: &Control) -> Result<(Version, bool)> {
+        let bundled = self.engine.read_version(&self.bundled, control)?;
         if has_download
-            && let Ok(downloaded) = self.engine.read_version(&self.downloaded())
+            && let Ok(downloaded) = self.engine.read_version(&self.downloaded(), control)
             && downloaded > bundled
         {
             return Ok((downloaded, true));
@@ -312,16 +347,18 @@ impl Component {
     }
 
     pub fn for_probe(&self) -> PathBuf {
-        if self.has_download().unwrap_or(false) && matches!(self.current(true), Ok((_, true))) {
+        if self.has_download().unwrap_or(false)
+            && matches!(self.current(true, &Control::default()), Ok((_, true)))
+        {
             self.downloaded()
         } else {
             self.bundled.clone()
         }
     }
 
-    fn status(&self, latest: Option<Version>) -> Result<Status> {
+    fn status(&self, latest: Option<Version>, control: &Control) -> Result<Status> {
         let has_download = self.has_download()?;
-        let (current, downloaded) = self.current(has_download)?;
+        let (current, downloaded) = self.current(has_download, control)?;
         Ok(Status {
             current: tag(current),
             downloaded,
@@ -331,15 +368,16 @@ impl Component {
         })
     }
 
-    fn install(&self, expected: &str, release: &Release) -> Result<Status> {
+    fn install(&self, expected: &str, release: &Release, control: &Control) -> Result<Status> {
         let latest = tag(release.version);
         if expected != latest {
             return Err("GitHub 上的最新版本已变化，请重新检查更新".into());
         }
-        let status = self.status(Some(release.version))?;
+        let status = self.status(Some(release.version), control)?;
         if !status.update_available {
             return Ok(status);
         }
+        control.check()?;
         let (_, _, repo, asset) = self.engine.info();
         DirBuilder::new()
             .recursive(true)
@@ -352,11 +390,12 @@ impl Component {
             true,
             &mut File::create(&archive)?,
             release.size,
+            control,
         )?;
         if bytes != release.size {
             return Err("组件压缩包下载不完整".into());
         }
-        self.publish(&stage, &archive, release)?;
+        self.publish(&stage, &archive, release, control)?;
         Ok(Status {
             current: latest.clone(),
             downloaded: true,
@@ -366,38 +405,41 @@ impl Component {
         })
     }
 
-    fn restore(&self, latest: Option<Version>) -> Result<Status> {
+    fn restore(&self, latest: Option<Version>, control: &Control) -> Result<Status> {
         if self.has_download()? {
-            fs::remove_file(self.downloaded())?;
+            control.commit(false, || fs::remove_file(self.downloaded()))?;
         }
-        self.status(latest)
+        self.status(latest, control)
     }
 
-    fn publish(&self, stage: &PrivateDir, archive: &Path, release: &Release) -> Result<()> {
+    fn publish(
+        &self,
+        stage: &PrivateDir,
+        archive: &Path,
+        release: &Release,
+        control: &Control,
+    ) -> Result<()> {
+        control.check()?;
         let mut hash = Sha256::new();
         io::copy(&mut File::open(archive)?, &mut hash)?;
         if format!("{:x}", hash.finalize()) != release.digest {
             return Err("组件压缩包 SHA-256 校验失败".into());
         }
-        let control = Control::default();
         let name = self.engine.info().0;
         let binary = stage.path().join(name);
-        let mut unzip = Running::start(
+        let file = File::create(&binary)?;
+        // Stream only the named binary; never let ZIP entries choose a filesystem destination.
+        let (status, _) = Running::start(
             command("/usr/bin/unzip")
                 .env_clear()
                 .args(["-p"])
                 .arg(archive)
                 .arg(name)
                 .stdout(Stdio::piped()),
-            &control,
-        )?;
-        let file = File::create(&binary)?;
-        // Stream only the named binary; never let ZIP entries choose a filesystem destination.
-        unzip.copy_stdout(&mut &file, MAX_BINARY)?;
-        if !unzip
-            .wait(&control, Some(Duration::from_secs(5)))?
-            .success()
-        {
+            control,
+        )?
+        .copy_stdout(&mut &file, MAX_BINARY, control, Duration::from_secs(30))?;
+        if !status.success() {
             return Err("无法解压组件可执行文件".into());
         }
         let mut header = [0; 16];
@@ -408,11 +450,11 @@ impl Component {
         file.set_permissions(Permissions::from_mode(0o700))?;
         file.sync_all()?;
         drop(file);
-        if self.engine.read_version(&binary)? != release.version {
+        if self.engine.read_version(&binary, control)? != release.version {
             return Err("组件版本与 GitHub 发布版本不一致".into());
         }
-        fs::rename(binary, self.downloaded())?;
-        Ok(())
+        // The control is shared by all updates; committing one must not disable cancellation.
+        control.commit(false, || fs::rename(binary, self.downloaded()))
     }
 }
 
@@ -452,16 +494,19 @@ pub async fn engine_update(
         .ok()
         .map(|root| root.join("cache").join(format!("{}.json", engine.info().0)));
     tauri::async_runtime::spawn_blocking(move || -> Result<Status> {
-        if !CAN_UPDATE {
-            return component.status(None);
-        }
         let cache = app.state::<UpdateCache>();
+        let _run = cache.begin()?;
+        let control = &cache.control;
+        if !CAN_UPDATE {
+            return component.status(None, control);
+        }
         let mut cached = match engine {
             Engine::Cfst => &cache.cfst,
             Engine::Xray => &cache.xray,
         }
         .lock()
         .unwrap();
+        control.check()?;
         let path = cache_path.as_deref();
         if cached.is_none() {
             *cached = path.and_then(CheckedVersion::read);
@@ -472,15 +517,15 @@ pub async fn engine_update(
         match action {
             Action::Status => {
                 drop(cached);
-                component.status(last_known)
+                component.status(last_known, control)
             }
             Action::Check => {
                 let version = match *cached {
                     Some(entry) if entry.younger_than(RECHECK_AFTER) => entry.version,
-                    _ => refresh_release(engine, &mut cached, path)?.version,
+                    _ => refresh_release(engine, &mut cached, path, control)?.version,
                 };
                 drop(cached);
-                component.status(Some(version))
+                component.status(Some(version), control)
             }
             Action::Install | Action::Restore => {
                 let state = app.state::<ProbeState>();
@@ -491,12 +536,12 @@ pub async fn engine_update(
                 if let Action::Install = action {
                     let expected = expected.as_deref().ok_or("请先检查更新")?;
                     // Never use cached metadata to authorize a download.
-                    let release = refresh_release(engine, &mut cached, path)?;
+                    let release = refresh_release(engine, &mut cached, path, control)?;
                     drop(cached);
-                    return component.install(expected, &release);
+                    return component.install(expected, &release, control);
                 }
                 drop(cached);
-                component.restore(last_known)
+                component.restore(last_known, control)
             }
         }
     })
@@ -558,7 +603,80 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_cancels_update_reaps_child_and_removes_staging() {
+        let work = temp();
+        let installed = work.path().join("cfst");
+        fs::write(&installed, b"installed version").unwrap();
+        let pending = work.path().join(".pending-update");
+        let updates = UpdateCache::default();
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _run = updates.begin().unwrap();
+                let stage = PrivateDir::new(pending.clone()).unwrap();
+                let partial = stage.path().join("cfst");
+                let pid = stage.path().join("pid");
+                let child = Running::start(
+                    command("/bin/sh")
+                        .args([
+                            "-c",
+                            "printf '%s' \"$$\" > \"$1\"; exec /bin/sleep 30",
+                            "sh",
+                        ])
+                        .arg(&pid)
+                        .stdout(Stdio::piped()),
+                    &updates.control,
+                )
+                .unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let child_pid = loop {
+                    if let Ok(value) = fs::read_to_string(&pid)
+                        && !value.is_empty()
+                    {
+                        break value;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "helper did not start");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let mut file = File::create(&partial).unwrap();
+                ready.send(child_pid).unwrap();
+                assert!(
+                    child
+                        .copy_stdout(
+                            &mut file,
+                            MAX_BINARY,
+                            &updates.control,
+                            Duration::from_secs(10)
+                        )
+                        .is_err()
+                );
+                assert!(
+                    updates
+                        .control
+                        .commit(false, || fs::rename(&partial, &installed))
+                        .is_err()
+                );
+            });
+            let child_pid = started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let start = std::time::Instant::now();
+            updates.shutdown();
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(!pending.exists());
+            assert_eq!(fs::read(&installed).unwrap(), b"installed version");
+            assert!(updates.begin().is_err());
+            assert!(
+                !command("/bin/ps")
+                    .args(["-p", &child_pid])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        });
+    }
+
+    #[test]
     fn validated_binary_replaces_atomically_and_can_be_restored() {
+        let control = Control::default();
         let work = temp();
         let mut component = simulate_older_bundle(Engine::Cfst, work.path());
         assert_eq!(component.for_probe(), component.bundled);
@@ -577,45 +695,56 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let version = Engine::Cfst.read_version(&bundled).unwrap();
+        let version = Engine::Cfst.read_version(&bundled, &control).unwrap();
         let mut release = Release {
             version,
             digest: format!("{:x}", Sha256::digest(fs::read(&archive).unwrap())),
             size: fs::metadata(&archive).unwrap().len(),
         };
-        component.publish(&stage, &archive, &release).unwrap();
-        let status = component.status(Some(version)).unwrap();
+        component
+            .publish(&stage, &archive, &release, &control)
+            .unwrap();
+        let status = component.status(Some(version), &control).unwrap();
         assert!(status.downloaded && !status.update_available);
         assert_eq!(component.for_probe(), component.downloaded());
         assert!(!stage.path().join("ip.txt").exists());
 
         let installed = fs::read(component.downloaded()).unwrap();
         release.version = [99, 0, 0];
-        assert!(component.publish(&stage, &archive, &release).is_err());
+        assert!(
+            component
+                .publish(&stage, &archive, &release, &control)
+                .is_err()
+        );
         release.digest = "0".repeat(64);
-        assert!(component.publish(&stage, &archive, &release).is_err());
+        assert!(
+            component
+                .publish(&stage, &archive, &release, &control)
+                .is_err()
+        );
         assert_eq!(fs::read(component.downloaded()).unwrap(), installed);
 
         component.bundled = bundled;
         assert_eq!(component.for_probe(), component.bundled);
-        assert!(!component.restore(None).unwrap().has_download);
+        assert!(!component.restore(None, &control).unwrap().has_download);
         assert!(!component.downloaded().exists());
     }
 
     #[test]
     #[ignore = "downloads and validates the latest official GitHub assets"]
     fn downloads_both_official_releases_into_isolated_storage() {
+        let control = Control::default();
         let work = temp();
         for engine in [Engine::Cfst, Engine::Xray] {
             let component = simulate_older_bundle(engine, work.path());
-            let release = engine.release().unwrap();
+            let release = engine.release(&control).unwrap();
             let latest = tag(release.version);
-            let status = component.install(&latest, &release).unwrap();
+            let status = component.install(&latest, &release, &control).unwrap();
             eprintln!("{} {latest}", engine.info().0);
             assert_eq!(status.current, latest);
             assert!(status.downloaded);
             assert_eq!(component.for_probe(), component.downloaded());
-            assert_eq!(component.restore(None).unwrap().current, "v0.0.0");
+            assert_eq!(component.restore(None, &control).unwrap().current, "v0.0.0");
         }
     }
 }
