@@ -12,15 +12,15 @@ export function createQueue() {
 }
 
 // Coalesce committed snapshots, never changes still being typed.
-export function createWriter(write: (value: string) => Promise<void>) {
-  let saved: string | undefined, requested: string | undefined, pending: Promise<void> | undefined
+export function createWriter<T = string>(write: (value: T) => Promise<void>) {
+  let saved: T | undefined, requested: T | undefined, pending: Promise<void> | undefined
   function flush() {
     if (pending) return pending
     if (requested === saved || requested === undefined) return Promise.resolve()
     pending = (async () => {
       try {
         while (saved !== requested) {
-          const value: string = requested
+          const value: T = requested
           try {
             await write(value)
             saved = value
@@ -35,10 +35,10 @@ export function createWriter(write: (value: string) => Promise<void>) {
     return pending
   }
   return {
-    seed(value: string) {
+    seed(value: T) {
       saved = requested = value
     },
-    save(value: string) {
+    save(value: T) {
       requested = value
       return flush()
     },

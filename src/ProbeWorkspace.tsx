@@ -14,7 +14,7 @@ import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
 import type { CfstSettingsController } from '@/use-cfst-settings-form'
 import type { FavoritesController } from '@/use-favorites'
 import type { OperationSession } from '@/use-operation'
-import type { useProbeInput } from '@/use-probe-input'
+import type { useCfstInputGroups, useProbeInput } from '@/use-probe-input'
 import type { XraySettingsController } from '@/use-xray-settings-form'
 import { appendXrayTargets } from '@/xray-targets'
 
@@ -39,7 +39,7 @@ function Workspace({
   updating: boolean
   cfstSettings: CfstSettingsController
   xraySettings: XraySettingsController
-  ipStorage: ReturnType<typeof useProbeInput>
+  ipStorage: ReturnType<typeof useCfstInputGroups>
   targetStorage: ReturnType<typeof useProbeInput>
   nodeStorage: ReturnType<typeof useProbeInput>
   favorites: FavoritesController

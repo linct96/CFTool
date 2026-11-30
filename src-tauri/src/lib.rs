@@ -3,6 +3,7 @@ mod config;
 mod engines;
 mod favorites;
 mod history;
+mod input_groups;
 mod probe;
 mod process;
 mod xray;
@@ -24,6 +25,7 @@ use tauri::{AppHandle, Manager, RunEvent, State, ipc::Channel};
 #[derive(Default)]
 struct ProbeState {
     engine_files: RwLock<()>,
+    cfst_preview: probe::CfstPreviewStore,
     favorites_lock: Mutex<()>,
     active: Mutex<Vec<ActiveProbe>>,
     finished: Condvar,
@@ -101,37 +103,22 @@ impl StoredInput {
 
     fn write(&self, dir: &Path, text: &str) -> io::Result<()> {
         self.check_size(text)?;
-        fs::create_dir_all(dir)?;
-        let temporary =
-            process::PrivateDir::new(dir.join(format!(".write-{}", uuid::Uuid::new_v4())))?;
-        let path = temporary.path().join(self.filename);
-        let mut file = process::private_file_options()
-            .create_new(true)
-            .write(true)
-            .open(&path)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(path, dir.join(self.filename))
+        write_atomic(dir, self.filename, text)
     }
 }
 
-#[tauri::command]
-async fn load_ip_list(app: AppHandle) -> Result<Option<String>, String> {
-    let dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || IP_LIST.read(&dir).map_err(|err| err.to_string()))
-        .await
-        .map_err(|err| err.to_string())?
-}
-
-#[tauri::command]
-async fn save_ip_list(app: AppHandle, ips: String) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        IP_LIST.write(&dir, &ips).map_err(|err| err.to_string())
-    })
-    .await
-    .map_err(|err| err.to_string())?
+fn write_atomic(dir: &Path, filename: &str, text: &str) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let temporary = process::PrivateDir::new(dir.join(format!(".write-{}", uuid::Uuid::new_v4())))?;
+    let path = temporary.path().join(filename);
+    let mut file = process::private_file_options()
+        .create_new(true)
+        .write(true)
+        .open(&path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(path, dir.join(filename))
 }
 
 #[tauri::command]
@@ -179,20 +166,44 @@ async fn save_xray_targets(app: AppHandle, targets: String) -> Result<(), String
 }
 
 #[tauri::command]
+async fn check_cfst_candidates(
+    app: AppHandle,
+    input: probe::CfstInput,
+) -> Result<probe::CfstPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ProbeState>();
+        let control = Control::default();
+        state
+            .cfst_preview
+            .check(input, |_, url| candidates::fetch(url, &control))
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 async fn run_probe(
     app: AppHandle,
     operation_id: String,
     request: String,
+    preview_id: Option<String>,
     progress: Channel<probe::Event>,
 ) -> Result<Option<probe::Report>, String> {
-    if request.len() > 1024 * 1024 {
+    if request.len() > 6 * INPUT_LIMIT + 64 * 1024 {
         return Err("测速输入超过 1 MB".into());
     }
-    let request: probe::Request = serde_json::from_str(&request).map_err(|_| "测速输入格式无效")?;
+    let mut request: probe::Request =
+        serde_json::from_str(&request).map_err(|_| "测速输入格式无效")?;
     let cfst = Component::new(&app, Engine::Cfst).map_err(|err| err.to_string())?;
     let root = history_dir(&app).map_err(|err| err.to_string())?;
+    let app_handle = app.clone();
     probe_task(app, operation_id, move |control| {
         progress.send(probe::Event::Accepted)?;
+        if let Some(id) = preview_id {
+            let state = app_handle.state::<ProbeState>();
+            request.use_preview(&state.cfst_preview, &id)?;
+        }
         probe::run(
             request,
             || cfst.for_probe(),
@@ -730,14 +741,15 @@ pub fn run() {
             config::save_cfst_settings,
             config::load_xray_settings,
             config::save_xray_settings,
-            load_ip_list,
-            save_ip_list,
+            input_groups::load_cfst_input_groups,
+            input_groups::save_cfst_input_groups,
             candidates::import_ip_subscription,
             load_vless_nodes,
             save_vless_nodes,
             load_xray_targets,
             save_xray_targets,
             engine_update,
+            check_cfst_candidates,
             run_probe,
             run_xray_probe,
             rerun_xray_probe,

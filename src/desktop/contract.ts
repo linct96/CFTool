@@ -94,3 +94,23 @@ export type EngineStatus = {
 
 export type RowEvent = { kind: 'routeWarning' | 'progress'; message: string }
 export type Accepted = { kind: 'accepted' }
+export type CfstInputGroup = { id: string; name: string; ips: string }
+
+export type CfstInputGroups = { activeId: string; groups: CfstInputGroup[] }
+
+export type CfstCandidateInput = {
+  ips: string
+  candidateLimit: number
+  ports: { fixed: number | null; protocol: 'http' | 'https' }
+}
+
+export type CfstCandidatePreview = {
+  direct: number
+  ipv4Cidr: string
+  ipv6Cidr: string
+  subscriptions: { line: number; valid: number }[]
+  issues: { line: number; message: string }[]
+  issueCount: number
+  total: number | null
+  previewId: string | null
+}

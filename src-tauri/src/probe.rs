@@ -46,11 +46,96 @@ fn reserve_xray_notes<'a>(
 
 #[derive(Deserialize)]
 pub struct Request {
+    #[serde(flatten)]
+    input: CfstInput,
+    settings: HashMap<String, String>,
+    #[serde(skip)]
+    preview: Option<candidates::CfstEndpoints>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfstInput {
     ips: String,
-    #[serde(rename = "candidateLimit")]
     candidate_limit: usize,
     ports: candidates::CfstPorts,
-    settings: HashMap<String, String>,
+}
+
+impl CfstInput {
+    fn validate(&self) -> Result<()> {
+        crate::IP_LIST.check_size(&self.ips)?;
+        if !(1..=1024).contains(&self.candidate_limit) {
+            return Err("每轮候选 IP 上限必须在 1–1024 之间".into());
+        }
+        self.ports.validate()
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.ips == other.ips
+            && self.candidate_limit == other.candidate_limit
+            && self.ports.same_strategy(&other.ports)
+    }
+}
+
+struct SavedPreview {
+    id: String,
+    input: CfstInput,
+    endpoints: candidates::CfstEndpoints,
+}
+
+#[derive(Default)]
+pub struct CfstPreviewStore(Mutex<Option<SavedPreview>>);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfstPreview {
+    #[serde(flatten)]
+    check: candidates::CandidateCheck,
+    total: Option<usize>,
+    preview_id: Option<String>,
+}
+
+impl CfstPreviewStore {
+    pub fn check(
+        &self,
+        input: CfstInput,
+        download: impl FnMut(usize, &Url) -> Result<String>,
+    ) -> Result<CfstPreview> {
+        input.validate()?;
+        let (check, endpoints) = candidates::CandidateCheck::inspect(
+            &input.ips,
+            input.ports.clone(),
+            input.candidate_limit,
+            download,
+        )?;
+        let total = endpoints.as_ref().map(BTreeMap::len);
+        let saved = endpoints.map(|endpoints| SavedPreview {
+            id: Uuid::new_v4().to_string(),
+            input,
+            endpoints,
+        });
+        let preview_id = saved.as_ref().map(|saved| saved.id.clone());
+        *self.0.lock().unwrap() = saved;
+        Ok(CfstPreview {
+            check,
+            total,
+            preview_id,
+        })
+    }
+}
+
+impl Request {
+    pub fn use_preview(&mut self, store: &CfstPreviewStore, id: &str) -> Result<()> {
+        let mut saved = store.0.lock().unwrap();
+        if !saved
+            .as_ref()
+            .is_some_and(|saved| saved.id == id && saved.input.matches(&self.input))
+        {
+            return Err("候选预览已失效，请重新检查候选".into());
+        }
+        self.preview = saved.take().map(|saved| saved.endpoints);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -683,25 +768,38 @@ pub fn run(
     control: &Control,
     emit: impl Fn(Event) + Sync,
 ) -> Result<Report> {
-    if !(1..=1024).contains(&request.candidate_limit) {
-        return Err("每轮候选 IP 上限必须在 1–1024 之间".into());
+    enum CandidateRound {
+        Preview(candidates::CfstEndpoints),
+        Live(candidates::PreparedCfst),
     }
-    request.ports.validate()?;
+
+    request.input.validate()?;
     let options = Options::parse(&request.settings)?;
-    let default_port = request.ports.group_port();
-    let input = candidates::parse(&request.ips)?.prepare(request.ports, request.candidate_limit);
-    confirm_network(&input.ips(), input.has_subscriptions(), control, &emit)?;
+    let default_port = request.input.ports.group_port();
+    let input = if let Some(ips) = request.preview {
+        let addresses = ips.keys().map(SocketAddr::ip).collect();
+        confirm_network(&addresses, false, control, &emit)?;
+        CandidateRound::Preview(ips)
+    } else {
+        let input = candidates::parse(&request.input.ips)?
+            .prepare(request.input.ports, request.input.candidate_limit);
+        confirm_network(&input.ips(), input.has_subscriptions(), control, &emit)?;
+        CandidateRound::Live(input)
+    };
     control.check()?;
     let _lock = history::lock(root)?;
     let id = history::new_id();
     emit(stage(Stage::PreparingTask));
     control.check()?;
     let cfst = cfst();
-    let ips = input.resolve(|line, url| {
-        control.check()?;
-        emit(Event::Subscription { line });
-        candidates::fetch(url, control)
-    })?;
+    let ips = match input {
+        CandidateRound::Preview(ips) => ips,
+        CandidateRound::Live(input) => input.resolve(|line, url| {
+            control.check()?;
+            emit(Event::Subscription { line });
+            candidates::fetch(url, control)
+        })?,
+    };
     let mut grouped = BTreeMap::<u16, Vec<CandidateItem>>::new();
     for (endpoint, notes) in ips {
         grouped
@@ -1811,10 +1909,13 @@ mod tests {
         let control = Control::default();
         let Err(error) = run(
             Request {
-                ips: "https://example.invalid/ips".into(),
-                candidate_limit: 256,
-                ports: candidates::CfstPorts::default(),
+                input: CfstInput {
+                    ips: "https://example.invalid/ips".into(),
+                    candidate_limit: 256,
+                    ports: candidates::CfstPorts::default(),
+                },
                 settings: HashMap::new(),
+                preview: None,
             },
             || panic!("preflight must run before selecting engines"),
             &root,
@@ -1841,10 +1942,13 @@ mod tests {
         let root = temp.path().join("history");
         let control = Control::default();
         let request = |ips: &str| Request {
-            ips: ips.into(),
-            candidate_limit: 256,
-            ports: candidates::CfstPorts::default(),
+            input: CfstInput {
+                ips: ips.into(),
+                candidate_limit: 256,
+                ports: candidates::CfstPorts::default(),
+            },
             settings: HashMap::new(),
+            preview: None,
         };
         for (input, expected) in [
             ("https://example.invalid/ips\nnot an IP", "第 2 行"),
@@ -1896,6 +2000,89 @@ mod tests {
             ]
         );
         assert!(history::list(&root, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cfst_input_preview_is_reused_in_the_actual_batch() {
+        let temp = PrivateDir::new(std::env::temp_dir().join(Uuid::new_v4().to_string())).unwrap();
+        let store = CfstPreviewStore::default();
+        let input = serde_json::json!({
+            "ips": "1.1.1.1 # direct\n1.1.1.1/32 # cidr\nhttps://example.invalid/ips",
+            "candidateLimit": 2,
+            "ports": { "fixed": 443, "protocol": "https" },
+            "settings": {}
+        });
+        let preview = store
+            .check(
+                serde_json::from_value(input.clone()).unwrap(),
+                |line, url| {
+                    assert_eq!(line, 3);
+                    assert_eq!(url.host_str(), Some("example.invalid"));
+                    Ok("1.1.1.1 # subscribed\n8.8.8.8 # sampled\n9.9.9.9".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(preview.total, Some(2));
+        let id = preview.preview_id.unwrap();
+
+        for (key, value) in [
+            ("ips", serde_json::json!("8.8.4.4")),
+            ("candidateLimit", serde_json::json!(3)),
+            (
+                "ports",
+                serde_json::json!({ "fixed": 8443, "protocol": "https" }),
+            ),
+        ] {
+            let mut changed = input.clone();
+            changed[key] = value;
+            let mut changed: Request = serde_json::from_value(changed).unwrap();
+            assert!(changed.use_preview(&store, &id).is_err());
+        }
+
+        let mut request: Request = serde_json::from_value(input.clone()).unwrap();
+        request.use_preview(&store, &id).unwrap();
+        let expected: Vec<SocketAddr> = ["1.1.1.1:443", "8.8.8.8:443"]
+            .map(|endpoint| endpoint.parse().unwrap())
+            .into();
+        let control = Control::default();
+        let events = Mutex::new(Vec::new());
+        assert!(
+            run(
+                request,
+                || temp.path().join("unused-cfst"),
+                temp.path(),
+                &control,
+                |event| {
+                    match &event {
+                        Event::RouteWarning { .. } => {
+                            control.approve();
+                        }
+                        Event::CfstBatchStart { .. } => control.cancel(),
+                        Event::Subscription { .. } => {
+                            panic!("the checked subscription must not be fetched again")
+                        }
+                        _ => {}
+                    }
+                    events.lock().unwrap().push(event);
+                }
+            )
+            .is_err()
+        );
+        let events = events.into_inner().unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            Event::CfstBatchStart { endpoints, .. } if endpoints == &expected && Some(endpoints.len()) == preview.total
+        )));
+        let record = history::list(temp.path(), Some(Kind::Cfst))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let record = history::load(temp.path(), &record.id).unwrap();
+        assert_eq!(
+            record.scans[0].items[0].notes,
+            ["cidr", "direct", "subscribed"]
+        );
+        let mut second_run: Request = serde_json::from_value(input).unwrap();
+        assert!(second_run.use_preview(&store, &id).is_err());
     }
 
     #[cfg(unix)]
@@ -1968,10 +2155,13 @@ done < "$input"
         assert!(
             run(
                 Request {
-                    ips: format!("{ips}\n127.0.0.8"),
-                    candidate_limit: 256,
-                    ports: candidates::CfstPorts::fixed(443),
-                    settings: settings.clone()
+                    input: CfstInput {
+                        ips: format!("{ips}\n127.0.0.8"),
+                        candidate_limit: 256,
+                        ports: candidates::CfstPorts::fixed(443),
+                    },
+                    settings: settings.clone(),
+                    preview: None,
                 },
                 || cfst.clone(),
                 &root,
@@ -2066,14 +2256,17 @@ done < "$input"
         let starts = AtomicUsize::new(0);
         run(
             Request {
-                ips: format!("{ips}\n127.0.0.8"),
-                candidate_limit: 256,
-                ports: candidates::CfstPorts::fixed(443),
+                input: CfstInput {
+                    ips: format!("{ips}\n127.0.0.8"),
+                    candidate_limit: 256,
+                    ports: candidates::CfstPorts::fixed(443),
+                },
                 settings: HashMap::from_iter(
                     settings
                         .into_iter()
                         .chain([("download".into(), "yes".into())]),
                 ),
+                preview: None,
             },
             || cfst.clone(),
             &root,

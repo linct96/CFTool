@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useCfstSettingsForm } from '@/use-cfst-settings-form'
 import { useFavorites } from '@/use-favorites'
-import { useProbeInput } from '@/use-probe-input'
+import { useCfstInputGroups, useProbeInput } from '@/use-probe-input'
 import { useXraySettingsForm } from '@/use-xray-settings-form'
 
 const primaryNavigation = [{ id: 'probe', label: '优选', icon: GaugeIcon }] as const
@@ -35,7 +35,7 @@ function App() {
   const cfstSettings = useCfstSettingsForm(desktop)
   const xraySettings = useXraySettingsForm(desktop)
   const nodeStorage = useProbeInput(desktop, 'nodes')
-  const ipStorage = useProbeInput(desktop, 'ips')
+  const ipStorage = useCfstInputGroups(desktop)
   const targetStorage = useProbeInput(desktop, 'targets')
   const favorites = useFavorites(desktop)
 

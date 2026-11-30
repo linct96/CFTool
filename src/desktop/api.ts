@@ -1,6 +1,9 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type {
   Accepted,
+  CfstCandidateInput,
+  CfstCandidatePreview,
+  CfstInputGroups,
   EngineStatus,
   FavoriteEntry,
   HistoryDetail,
@@ -28,10 +31,11 @@ export const api = {
   watchClose: (notify: () => void) =>
     invoke<void>('watch_close', { channel: new Channel<null>(notify) }),
   finishClose: () => invoke<void>('finish_close'),
-  load_ip_list: () => invoke<string | null>('load_ip_list'),
+  load_cfst_input_groups: () => invoke<CfstInputGroups>('load_cfst_input_groups'),
   load_vless_nodes: () => invoke<string | null>('load_vless_nodes'),
   load_xray_targets: () => invoke<string | null>('load_xray_targets'),
-  save_ip_list: (ips: string) => invoke<void>('save_ip_list', { ips }),
+  save_cfst_input_groups: (groups: CfstInputGroups) =>
+    invoke<void>('save_cfst_input_groups', { groups }),
   save_vless_nodes: (nodes: string) => invoke<void>('save_vless_nodes', { nodes }),
   save_xray_targets: (targets: string) => invoke<void>('save_xray_targets', { targets }),
   import_ip_subscription: (args: { body: string }) =>
@@ -57,16 +61,14 @@ export const api = {
     invoke<FavoriteEntry[]>('upsert_favorites', args),
   remove_favorites: (args: { endpoints: string[] }) =>
     invoke<FavoriteEntry[]>('remove_favorites', args),
+  check_cfst_candidates: (input: CfstCandidateInput) =>
+    invoke<CfstCandidatePreview>('check_cfst_candidates', { input }),
   run_probe: ({
     request,
     ...task
   }: Round & {
-    request: {
-      ips: string
-      candidateLimit: number
-      ports: { fixed: number | null; protocol: 'http' | 'https' }
-      settings: Settings
-    }
+    request: CfstCandidateInput & { settings: Settings }
+    previewId?: string
   }) => invoke<Report>('run_probe', { ...task, request: JSON.stringify(request) }),
   run_xray_probe: (args: Round & { targets: string; nodes: string; settings: Settings }) =>
     invoke<Report>('run_xray_probe', args),

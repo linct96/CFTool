@@ -3,7 +3,7 @@ use crate::{
     xray,
 };
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{BuildHasher, RandomState},
@@ -142,9 +142,9 @@ pub fn import_ip_subscription(body: &str) -> std::result::Result<Vec<String>, St
         .collect())
 }
 
-type CfstEndpoints = BTreeMap<SocketAddr, BTreeSet<String>>;
+pub type CfstEndpoints = BTreeMap<SocketAddr, BTreeSet<String>>;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum PortProtocol {
     Http,
@@ -152,7 +152,7 @@ enum PortProtocol {
     Https,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct CfstPorts {
     fixed: Option<u16>,
     #[serde(default)]
@@ -162,6 +162,10 @@ pub struct CfstPorts {
 }
 
 impl CfstPorts {
+    pub fn same_strategy(&self, other: &Self) -> bool {
+        self.fixed == other.fixed && (self.fixed.is_some() || self.protocol == other.protocol)
+    }
+
     fn pool(&self) -> &'static [u16] {
         // https://developers.cloudflare.com/fundamentals/reference/network-ports/
         match self.protocol {
@@ -219,13 +223,24 @@ pub struct PreparedCfst {
 }
 
 pub fn parse(input: &str) -> Result<Input> {
+    let input = parse_lines(input, |line, message| {
+        Err(format!("IP 列表第 {line} 行：{message}").into())
+    })?;
+    if input.is_empty() {
+        return Err("请先输入至少一个 IP、CIDR 网段或订阅链接".into());
+    }
+    Ok(input)
+}
+
+fn parse_lines(input: &str, mut issue: impl FnMut(usize, String) -> Result<()>) -> Result<Input> {
     let mut ips = Vec::new();
     let mut networks = BTreeMap::<IpNet, BTreeSet<String>>::new();
     let mut subscriptions = Vec::new();
     for (line, entry, note) in entries(input) {
         if let Some((ip, port)) = endpoint(entry) {
             if port == Some(u16::MAX) {
-                return Err(format!("IP 列表第 {line} 行：CFST 不支持测速端口 65535").into());
+                issue(line, "CFST 不支持测速端口 65535".into())?;
+                continue;
             }
             ips.push(Candidate {
                 ip,
@@ -244,26 +259,103 @@ pub fn parse(input: &str) -> Result<Input> {
                 continue;
             }
             if subscriptions.len() == MAX_SUBSCRIPTIONS {
-                return Err(
-                    format!("IP 列表最多可填写 {MAX_SUBSCRIPTIONS} 个不同的订阅链接").into(),
-                );
+                issue(
+                    line,
+                    format!("IP 列表最多可填写 {MAX_SUBSCRIPTIONS} 个不同的订阅链接"),
+                )?;
+                continue;
             }
             subscriptions.push((line, url));
         } else {
-            return Err(
-                format!("IP 列表第 {line} 行不是有效的 IP、CIDR 网段或 HTTPS 订阅链接").into(),
-            );
+            issue(line, "无效的 IP、CIDR 网段或 HTTPS 订阅链接".into())?;
         }
     }
 
-    if ips.is_empty() && networks.is_empty() && subscriptions.is_empty() {
-        return Err("请先输入至少一个 IP、CIDR 网段或订阅链接".into());
-    }
     Ok(Input {
         ips,
         networks,
         subscriptions,
     })
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateCheck {
+    direct: usize,
+    ipv4_cidr: String,
+    ipv6_cidr: String,
+    subscriptions: Vec<SubscriptionCount>,
+    issues: Vec<CandidateIssue>,
+    issue_count: usize,
+}
+
+#[derive(Serialize)]
+struct SubscriptionCount {
+    line: usize,
+    valid: usize,
+}
+
+#[derive(Serialize)]
+struct CandidateIssue {
+    line: usize,
+    message: String,
+}
+
+impl CandidateCheck {
+    fn issue(&mut self, line: usize, message: String) {
+        self.issue_count += 1;
+        if self.issues.len() < 100 {
+            self.issues.push(CandidateIssue { line, message });
+        }
+    }
+
+    pub fn inspect(
+        text: &str,
+        ports: CfstPorts,
+        limit: usize,
+        download: impl FnMut(usize, &Url) -> Result<String>,
+    ) -> Result<(Self, Option<CfstEndpoints>)> {
+        let mut check = Self::default();
+        let input = parse_lines(text, |line, message| {
+            check.issue(line, message);
+            Ok(())
+        })?;
+        if input.is_empty() && check.issue_count == 0 {
+            return Err("请先输入至少一个 IP、CIDR 网段或订阅链接".into());
+        }
+        let (ipv4, ipv6) = network_sizes(&input.networks);
+        check.ipv4_cidr = ipv4;
+        check.ipv6_cidr = ipv6;
+        let mut input = input.prepare_with_counts(ports, limit, Some(&mut check));
+        input.resolve_subscriptions(download, Some(&mut check))?;
+        check.issues.sort_by_key(|issue| issue.line);
+        let endpoints = if check.issue_count == 0 {
+            Some(input.finish()?)
+        } else {
+            None
+        };
+        Ok((check, endpoints))
+    }
+}
+
+fn network_sizes(networks: &BTreeMap<IpNet, BTreeSet<String>>) -> (String, String) {
+    let mut ipv4 = 0u64;
+    let mut ipv6 = 0u128;
+    let mut full_ipv6 = false;
+    for network in IpNet::aggregate(&networks.keys().copied().collect()) {
+        match network {
+            IpNet::V4(net) => ipv4 += 1 << (32 - net.prefix_len()),
+            IpNet::V6(net) if net.prefix_len() == 0 => full_ipv6 = true,
+            IpNet::V6(net) => ipv6 += 1 << (128 - net.prefix_len()),
+        }
+    }
+    let ipv6 = if full_ipv6 {
+        // 2^128 is one beyond the largest u128 value.
+        "340282366920938463463374607431768211456".into()
+    } else {
+        ipv6.to_string()
+    };
+    (ipv4.to_string(), ipv6)
 }
 
 fn sample<T>(items: impl ExactSizeIterator<Item = T>, limit: usize) -> impl Iterator<Item = T> {
@@ -275,14 +367,15 @@ fn sample<T>(items: impl ExactSizeIterator<Item = T>, limit: usize) -> impl Iter
 }
 
 fn add_candidate(pool: &mut CfstEndpoints, candidate: Candidate, ports: &CfstPorts) {
-    let notes = pool
-        .entry(SocketAddr::new(
-            candidate.ip,
-            candidate.port.unwrap_or_else(|| ports.pick(candidate.ip)),
-        ))
-        .or_default();
+    let notes = pool.entry(candidate.socket_addr(ports)).or_default();
     if !candidate.note.is_empty() {
         notes.insert(candidate.note);
+    }
+}
+
+impl Candidate {
+    fn socket_addr(&self, ports: &CfstPorts) -> SocketAddr {
+        SocketAddr::new(self.ip, self.port.unwrap_or_else(|| ports.pick(self.ip)))
     }
 }
 
@@ -333,10 +426,26 @@ fn sample_networks(
 }
 
 impl Input {
+    fn is_empty(&self) -> bool {
+        self.ips.is_empty() && self.networks.is_empty() && self.subscriptions.is_empty()
+    }
+
     pub fn prepare(self, ports: CfstPorts, limit: usize) -> PreparedCfst {
+        self.prepare_with_counts(ports, limit, None)
+    }
+
+    fn prepare_with_counts(
+        self,
+        ports: CfstPorts,
+        limit: usize,
+        check: Option<&mut CandidateCheck>,
+    ) -> PreparedCfst {
         let mut direct = CfstEndpoints::new();
         for candidate in self.ips {
             add_candidate(&mut direct, candidate, &ports);
+        }
+        if let Some(check) = check {
+            check.direct = direct.len();
         }
         let direct: CfstEndpoints = sample(direct.into_iter(), limit).collect();
         let sampled_cidrs = if direct.len() < limit {
@@ -390,16 +499,51 @@ impl PreparedCfst {
 
     pub fn resolve(
         mut self,
-        mut download: impl FnMut(usize, &Url) -> Result<String>,
+        download: impl FnMut(usize, &Url) -> Result<String>,
     ) -> Result<CfstEndpoints> {
-        for (line, url) in self.subscriptions {
-            let candidates = download(line, &url)
-                .and_then(|body| parse_subscription(&body))
-                .map_err(|err| format!("IP 列表第 {line} 行：{err}"))?;
+        self.resolve_subscriptions(download, None)?;
+        self.finish()
+    }
+
+    fn resolve_subscriptions(
+        &mut self,
+        mut download: impl FnMut(usize, &Url) -> Result<String>,
+        mut check: Option<&mut CandidateCheck>,
+    ) -> Result<()> {
+        for (line, url) in self.subscriptions.drain(..) {
+            let candidates = match download(line, &url).and_then(|body| parse_subscription(&body)) {
+                Ok(candidates) => candidates,
+                Err(err) => {
+                    let Some(check) = check.as_deref_mut() else {
+                        return Err(format!("IP 列表第 {line} 行：{err}").into());
+                    };
+                    check
+                        .subscriptions
+                        .push(SubscriptionCount { line, valid: 0 });
+                    check.issue_count += 1;
+                    check.issues.push(CandidateIssue {
+                        line,
+                        message: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if let Some(check) = check.as_deref_mut() {
+                let valid = candidates
+                    .iter()
+                    .map(|candidate| candidate.socket_addr(&self.ports))
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                check.subscriptions.push(SubscriptionCount { line, valid });
+            }
             for candidate in candidates {
                 add_candidate(&mut self.derived, candidate, &self.ports);
             }
         }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<CfstEndpoints> {
         merge_direct_duplicates(&mut self.direct, &mut self.derived);
         self.direct.extend(sample(
             self.derived.into_iter(),
@@ -605,6 +749,42 @@ pub fn fetch(url: &Url, control: &Control) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cfst_input_check_reports_source_counts_and_error_lines() {
+        let text = "# sources\r\n1.1.1.1 # direct\r\n1.1.1.1:443\r\n8.8.8.0/24\r\n8.8.8.0/25\r\n2606:4700::/64\r\nnot an IP\r\nhttps://example.invalid/download\r\nhttps://example.invalid/body\r\nhttps://example.invalid/valid";
+        let (report, endpoints) =
+            CandidateCheck::inspect(text, CfstPorts::fixed(443), 3, |line, _| match line {
+                8 => Err("下载失败".into()),
+                9 => Ok("# bad entry follows\n127.0.0.1".into()),
+                10 => Ok("1.1.1.1\n1.1.1.1:443 # duplicate\n8.8.4.4".into()),
+                _ => unreachable!(),
+            })
+            .unwrap();
+        assert_eq!(report.direct, 1);
+        assert_eq!(report.ipv4_cidr, "256");
+        assert_eq!(report.ipv6_cidr, "18446744073709551616");
+        assert_eq!(
+            report
+                .subscriptions
+                .iter()
+                .map(|source| (source.line, source.valid))
+                .collect::<Vec<_>>(),
+            [(8, 0), (9, 0), (10, 2)]
+        );
+        assert_eq!(report.issue_count, 3);
+        assert_eq!(
+            report
+                .issues
+                .iter()
+                .map(|issue| issue.line)
+                .collect::<Vec<_>>(),
+            [7, 8, 9]
+        );
+        assert_eq!(report.issues[1].message, "下载失败");
+        assert!(report.issues[2].message.contains("订阅内容第 2 行"));
+        assert!(endpoints.is_none());
+    }
 
     #[test]
     fn cfst_candidate_limit_prioritizes_direct_endpoints_and_deduplicates_sources() {

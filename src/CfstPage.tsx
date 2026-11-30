@@ -3,6 +3,7 @@ import { Play, Server, Square } from 'lucide-react'
 import { useState } from 'react'
 import { CfstResults } from '@/CfstResults'
 import { CfstSourcesSheet } from '@/CfstSourcesSheet'
+import type { CfstPreviewRun } from '@/CfstSourcesSheet'
 import { NetworkPromptDialog } from '@/NetworkPromptDialog'
 import {
   ProbeHistory,
@@ -13,7 +14,12 @@ import {
 import type { HistoryReplay } from '@/ProbeHistory'
 import type { ProbeBarTone, ProbeStatusBarConfig } from '@/ProbeStatusBar'
 import { formatCfstSummary } from '@/QuickConfigPopover'
-import { defaultCfstSettings, toProbeSettings } from '@/cfst-settings-schema'
+import {
+  defaultCfstSettings,
+  sameCfstCandidateInput,
+  toCfstCandidateInput,
+  toProbeSettings,
+} from '@/cfst-settings-schema'
 import type { CfstSettingsDraft } from '@/cfst-settings-schema'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -26,7 +32,7 @@ import type { LiveProbeState } from '@/result-model'
 import type { RowFeedbackItem } from '@/results-shared'
 import type { CfstSettingsController } from '@/use-cfst-settings-form'
 import type { OperationSession } from '@/use-operation'
-import type { useProbeInput } from '@/use-probe-input'
+import type { useCfstInputGroups } from '@/use-probe-input'
 import { useProbeRecords } from '@/use-probe-records'
 
 const sourceSettingFields = [
@@ -66,7 +72,7 @@ export function useCfstView({
   updating: boolean
   session: OperationSession
   cfstSettings: CfstSettingsController
-  ipStorage: ReturnType<typeof useProbeInput>
+  ipStorage: ReturnType<typeof useCfstInputGroups>
   visible: boolean
   onCloseQuickConfig: () => void
   onOpenSettings: () => void
@@ -146,13 +152,13 @@ export function useCfstView({
     setProgressRatio(null)
   }
 
-  function startProbe() {
+  function startProbe(preview?: CfstPreviewRun) {
     if (cannotStart || controller.busy() || settingsForm.state.isSubmitting) return
     onCloseQuickConfig()
     void settingsForm.handleSubmit({
       start: async (values) => {
         closeSourcesSheet()
-        await runCfstProbe(values)
+        await runCfstProbe(values, preview)
       },
       invalid: () => {
         const invalidSourceField = sourceSettingFields.find(
@@ -173,10 +179,13 @@ export function useCfstView({
     })
   }
 
-  async function runCfstProbe(values: CfstSettingsDraft) {
+  async function runCfstProbe(values: CfstSettingsDraft, preview?: CfstPreviewRun) {
+    const input = toCfstCandidateInput(ipList, values)
+    if (!input) return
     const settings = toProbeSettings(values)
     const operationId = controller.begin('cfst', null, (err) => setError({ message: String(err) }))
     if (!operationId) return
+    preview?.consume()
     onCloseQuickConfig()
     setHistory(null)
     setProgressRatio(null)
@@ -217,12 +226,8 @@ export function useCfstView({
     try {
       const response = await api.run_probe({
         operationId,
-        request: {
-          ips: ipList,
-          candidateLimit: values.candidateLimit ?? defaultCfstSettings.candidateLimit,
-          ports: { fixed: values.fallbackPort, protocol: values.portProtocol },
-          settings,
-        },
+        request: { ...input, settings },
+        previewId: preview && sameCfstCandidateInput(preview.input, input) ? preview.id : undefined,
         progress: run.progress,
       })
       if (response === null) {
@@ -489,7 +494,7 @@ export function useCfstView({
           type="button"
           className="cfst-primary-start"
           disabled={cannotStart}
-          onClick={startProbe}
+          onClick={() => startProbe()}
         >
           <Play data-icon="inline-start" aria-hidden="true" />
           {startLabel}
@@ -533,6 +538,7 @@ export function useCfstView({
           ipStorage={ipStorage}
           ipSummary={ipSummary}
           cannotStart={cannotStart}
+          cannotCheck={roundBlocked || settingsBlocked || ipStorage.blocked || !ipList.trim()}
           startLabel={startLabel}
           networkPromptOpen={networkPromptOpen}
           onStartProbe={startProbe}
@@ -684,7 +690,7 @@ export function useCfstView({
                         >
                           自定义列表
                         </Button>
-                        <Button type="button" disabled={cannotStart} onClick={startProbe}>
+                        <Button type="button" disabled={cannotStart} onClick={() => startProbe()}>
                           <Play data-icon="inline-start" aria-hidden="true" />
                           {startLabel}
                         </Button>

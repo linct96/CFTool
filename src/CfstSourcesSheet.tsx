@@ -2,7 +2,15 @@ import { Toast } from '@base-ui/react/toast'
 import { useStore } from '@tanstack/react-form'
 import { ChevronDown, Download, Play } from 'lucide-react'
 import { useRef, useState } from 'react'
-import { candidateLimitBounds, fallbackPortBounds } from '@/cfst-settings-schema'
+import { CfstCandidateReport } from '@/CfstCandidateReport'
+import { CfstInputGroupControls } from '@/CfstInputGroupControls'
+import {
+  candidateLimitBounds,
+  fallbackPortBounds,
+  sameCfstCandidateInput,
+  toCfstCandidateInput,
+} from '@/cfst-settings-schema'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Field, FieldError, FieldLabel } from '@/components/ui/field'
@@ -12,6 +20,7 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from '@/com
 import { Textarea } from '@/components/ui/textarea'
 import { ToastViewport } from '@/components/ui/toast'
 import { api } from '@/desktop/api'
+import type { CfstCandidateInput, CfstCandidatePreview } from '@/desktop/contract'
 import {
   appendIpEntries,
   countCoveredIps,
@@ -21,7 +30,7 @@ import {
 } from '@/ip-library'
 import type { IpListSummary } from '@/ip-library'
 import type { CfstSettingsForm } from '@/use-cfst-settings-form'
-import type { useProbeInput } from '@/use-probe-input'
+import type { useCfstInputGroups } from '@/use-probe-input'
 
 type IpLibrarySource = (typeof ipLibraries)[number]
 type PortStrategy = 'https' | 'http' | 'fixed'
@@ -29,6 +38,13 @@ type ImportStatus = {
   tone: 'neutral' | 'ok' | 'warn' | 'error'
   message: string
 }
+
+export type CfstPreviewRun = { input: CfstCandidateInput; id: string; consume: () => void }
+
+type CandidateCheckSnapshot = {
+  groupId: string
+  input: CfstCandidateInput
+} & ({ result: CfstCandidatePreview; error?: never } | { error: string; result?: never })
 
 const libraryGroups = [
   {
@@ -107,6 +123,7 @@ export function CfstSourcesSheet({
   ipStorage,
   ipSummary,
   cannotStart,
+  cannotCheck,
   startLabel,
   networkPromptOpen,
   onStartProbe,
@@ -118,18 +135,22 @@ export function CfstSourcesSheet({
   desktop: boolean
   settingsForm: CfstSettingsForm
   settingsBlocked: boolean
-  ipStorage: ReturnType<typeof useProbeInput>
+  ipStorage: ReturnType<typeof useCfstInputGroups>
   ipSummary: IpListSummary
   cannotStart: boolean
+  cannotCheck: boolean
   startLabel: string
   networkPromptOpen: boolean
-  onStartProbe: () => void
+  onStartProbe: (preview?: CfstPreviewRun) => void
 }) {
   const { add, close } = Toast.useToastManager()
   const [libraryPopoverOpen, setLibraryPopoverOpen] = useState(false)
   const [importPending, setImportPending] = useState(false)
   const [importStatus, setImportStatus] = useState<ImportStatus | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [candidateCheck, setCandidateCheck] = useState<CandidateCheckSnapshot | null>(null)
   const lastFixedPortRef = useRef(443)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const candidateLimit = useStore(settingsForm.store, (state) => state.values.candidateLimit)
   const fallbackPort = useStore(settingsForm.store, (state) => state.values.fallbackPort)
@@ -137,6 +158,21 @@ export function CfstSourcesSheet({
   const submissionAttempts = useStore(settingsForm.store, (state) => state.submissionAttempts)
   const candidateLimitMeta = useStore(settingsForm.store, (state) => state.fieldMeta.candidateLimit)
   const fallbackPortMeta = useStore(settingsForm.store, (state) => state.fieldMeta.fallbackPort)
+
+  const input = toCfstCandidateInput(ipStorage.value, {
+    candidateLimit,
+    fallbackPort,
+    portProtocol,
+  })
+  const currentCheck =
+    candidateCheck &&
+    candidateCheck.groupId === ipStorage.active.id &&
+    input &&
+    sameCfstCandidateInput(candidateCheck.input, input)
+      ? candidateCheck
+      : null
+  const preview = currentCheck?.result
+  const checkBlocked = cannotCheck || !input || checking || importPending
 
   const portStrategy: PortStrategy = fallbackPort === null ? portProtocol : 'fixed'
 
@@ -164,6 +200,35 @@ export function CfstSourcesSheet({
       : portStrategy === 'http'
         ? '随机 HTTP'
         : '随机 HTTPS'
+
+  async function checkCandidates() {
+    if (checkBlocked) return
+    const snapshot = { groupId: ipStorage.active.id, input }
+    setChecking(true)
+    setCandidateCheck(null)
+    onAdvancedOpenChange(false)
+    try {
+      setCandidateCheck({ ...snapshot, result: await api.check_cfst_candidates(input) })
+    } catch (error) {
+      setCandidateCheck({ ...snapshot, error: String(error) })
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  function selectSourceLine(line: number) {
+    const textarea = textareaRef.current
+    if (!textarea) return
+    const lines = textarea.value.split('\n')
+    if (line < 1 || line > lines.length) return
+    const selected = lines[line - 1]
+    const start = lines.slice(0, line - 1).reduce((length, text) => length + text.length + 1, 0)
+    textarea.focus()
+    textarea.setSelectionRange(start, start + selected.length)
+    textarea.scrollTop =
+      (line - 1) * Number.parseFloat(getComputedStyle(textarea).lineHeight) -
+      textarea.clientHeight / 2
+  }
 
   function importIpEntries(entries: string[]) {
     let added: string[] = []
@@ -212,7 +277,7 @@ export function CfstSourcesSheet({
     ipStorage.edit('')
     ipStorage.commit()
     setImportStatus(null)
-    document.getElementById('ip-list')?.focus()
+    textareaRef.current?.focus()
     const toastId = add({
       title: '已清空 IP 列表',
       actionProps: {
@@ -220,9 +285,8 @@ export function CfstSourcesSheet({
         'aria-label': '撤销清空 IP 列表',
         onClick: () => {
           close(toastId)
-          ipStorage.edit(previous)
+          ipStorage.edit((value) => value || previous)
           ipStorage.commit()
-          document.getElementById('ip-list')?.focus()
         },
       },
     })
@@ -268,10 +332,14 @@ export function CfstSourcesSheet({
       <SheetContent keepMounted className="cfst-sources-sheet max-w-[min(26rem,90vw)]">
         <SheetHeader className="cfst-sources-header">
           <SheetTitle>自定义列表</SheetTitle>
-          <span className={summaryBadgeClass}>{ipSummary.total} 条</span>
         </SheetHeader>
 
         <div className="cfst-sources-body flex min-h-0 flex-1 flex-col gap-2.5 p-3.5">
+          <CfstInputGroupControls
+            storage={ipStorage}
+            disabled={ipStorage.blocked || importPending}
+            onGroupChange={() => setImportStatus(null)}
+          />
           {/* Unified Editor Card */}
           <div
             className={`cfst-editor-card flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-background transition-colors focus-within:border-ring ${
@@ -366,6 +434,7 @@ export function CfstSourcesSheet({
 
             <Textarea
               id="ip-list"
+              ref={textareaRef}
               aria-label="IP 列表"
               className="cfst-ip-textarea field-sizing-fixed min-h-0 flex-1 overflow-auto rounded-none border-0 bg-transparent px-3 py-2 font-mono text-xs/5 shadow-none focus-visible:ring-0 md:text-xs/5 dark:bg-transparent"
               wrap="off"
@@ -407,6 +476,18 @@ export function CfstSourcesSheet({
               )}
             </div>
           </div>
+
+          {preview && <CfstCandidateReport result={preview} onSelectLine={selectSourceLine} />}
+          {currentCheck?.error && (
+            <Alert
+              variant="destructive"
+              className="cfst-candidate-check-error max-h-24 shrink-0 overflow-y-auto"
+            >
+              <AlertDescription className="cfst-candidate-check-message wrap-anywhere">
+                {currentCheck.error}
+              </AlertDescription>
+            </Alert>
+          )}
 
           {/* Collapsible Sampling & Port Section */}
           <Collapsible
@@ -606,10 +687,36 @@ export function CfstSourcesSheet({
         </div>
 
         <SheetFooter className="cfst-sources-footer">
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            关闭
+          <Button
+            type="button"
+            variant="outline"
+            className="cfst-check-candidates"
+            disabled={checkBlocked}
+            onClick={() => void checkCandidates()}
+          >
+            {checking ? '正在检查…' : '检查候选'}
           </Button>
-          <Button type="button" disabled={cannotStart} onClick={onStartProbe}>
+          <Button
+            type="button"
+            className="cfst-start-from-sources"
+            disabled={
+              cannotStart ||
+              checking ||
+              importPending ||
+              (preview !== undefined && preview.total === null)
+            }
+            onClick={() => {
+              onStartProbe(
+                currentCheck && preview?.previewId
+                  ? {
+                      input: currentCheck.input,
+                      id: preview.previewId,
+                      consume: () => setCandidateCheck(null),
+                    }
+                  : undefined,
+              )
+            }}
+          >
             <Play data-icon="inline-start" aria-hidden="true" />
             {startLabel}
           </Button>

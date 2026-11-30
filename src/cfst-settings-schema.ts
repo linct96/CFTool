@@ -1,9 +1,15 @@
 import { z } from 'zod'
+import type { CfstCandidateInput } from './desktop/contract'
 
 export const defaultCfstUrl = 'https://cf.xiu2.xyz/url'
 export const candidateLimitBounds = { min: 1, max: 1024 } as const
 export const fallbackPortBounds = { min: 1, max: 65534 } as const
 const fixedPortSchema = z.number().int().min(fallbackPortBounds.min).max(fallbackPortBounds.max)
+const candidateLimitSchema = z
+  .number()
+  .int()
+  .min(candidateLimitBounds.min)
+  .max(candidateLimitBounds.max)
 
 const numericDraft = z.union([z.number(), z.null(), z.nan()])
 const draftSchema = z.object({
@@ -89,8 +95,7 @@ export const cfstSettingsSchema = draftSchema.superRefine((values, context) => {
   }
 
   const { min: minLimit, max: maxLimit } = candidateLimitBounds
-  const limit = values.candidateLimit
-  if (limit === null || !Number.isInteger(limit) || limit < minLimit || limit > maxLimit)
+  if (!candidateLimitSchema.safeParse(values.candidateLimit).success)
     issue('candidateLimit', `请输入 ${minLimit}–${maxLimit} 之间的整数。`)
   if (values.fallbackPort !== null && !fixedPortSchema.safeParse(values.fallbackPort).success)
     issue('fallbackPort', `请输入 ${fallbackPortBounds.min}–${fallbackPortBounds.max} 之间的整数。`)
@@ -160,4 +165,27 @@ export function toProbeSettings(values: CfstSettingsDraft) {
     if (value !== null && String(value).trim() !== '') settings[key] = String(value).trim()
   }
   return settings
+}
+
+export function toCfstCandidateInput(
+  ips: string,
+  {
+    candidateLimit,
+    fallbackPort,
+    portProtocol,
+  }: Pick<CfstSettingsDraft, 'candidateLimit' | 'fallbackPort' | 'portProtocol'>,
+): CfstCandidateInput | null {
+  const limit = candidateLimitSchema.safeParse(candidateLimit)
+  if (!limit.success || (fallbackPort !== null && !fixedPortSchema.safeParse(fallbackPort).success))
+    return null
+  return { ips, candidateLimit: limit.data, ports: { fixed: fallbackPort, protocol: portProtocol } }
+}
+
+export function sameCfstCandidateInput(first: CfstCandidateInput, second: CfstCandidateInput) {
+  return (
+    first.ips === second.ips &&
+    first.candidateLimit === second.candidateLimit &&
+    first.ports.fixed === second.ports.fixed &&
+    (first.ports.fixed !== null || first.ports.protocol === second.ports.protocol)
+  )
 }
