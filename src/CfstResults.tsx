@@ -1,4 +1,4 @@
-import { ArrowRight, Check, Copy, Play } from 'lucide-react'
+import { ArrowRight, Check, Copy, Download, Play } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
@@ -16,7 +16,13 @@ import {
 } from '@/components/ui/table'
 import { ProbeStatusBar } from '@/ProbeStatusBar'
 import type { ProbeStatusBarConfig, ProbeStatusMetric } from '@/ProbeStatusBar'
-import { cfstRowKey, filterCfstResults, projectCfstResults } from '@/result-model'
+import {
+  cfstRowKey,
+  collectSelectedCfstRows,
+  filterCfstResults,
+  formatCfstCsv,
+  projectCfstResults,
+} from '@/result-model'
 import type { CfstSortKey, LiveProbeState, ProbeGroup, SortDir } from '@/result-model'
 import {
   BulkActionBar,
@@ -66,12 +72,12 @@ export function CfstResults({
     feedback?: RowFeedbackItem
   }
   selection?: {
-    endpoints: ReadonlySet<string>
+    rowKeys: ReadonlySet<string>
     disabled: boolean
     handoffDisabled: boolean
     onSendToXray: (entries: string[], autoStart: boolean) => void
-    change: (endpoint: string, checked: boolean) => void
-    replace: (endpoints: string[]) => void
+    change: (rowKey: string, checked: boolean) => void
+    replace: (rowKeys: string[]) => void
   }
   statusBar?: ProbeStatusBarConfig
   emptyState?: ReactNode
@@ -83,6 +89,7 @@ export function CfstResults({
   const [search, setSearch] = useState('')
   const [coloFilter, setColoFilter] = useState<string | null>(null)
   const [zeroLossOnly, setZeroLossOnly] = useState(false)
+  const [topCountInput, setTopCountInput] = useState('10')
   const [sort, setSort] = useState<{ key: CfstSortKey; dir: SortDir }>({
     key: 'default',
     dir: 'asc',
@@ -103,10 +110,34 @@ export function CfstResults({
   if (!visible) return null
 
   const hasTableRows = sortedRows.length > 0
+  const topCount = Number(topCountInput)
+  const canSelectTop = Number.isSafeInteger(topCount) && topCount > 0
   const selectedVisibleCount = selection
-    ? visibleSelectable.filter((endpoint) => selection.endpoints.has(endpoint)).length
+    ? visibleSelectable.filter((key) => selection.rowKeys.has(key)).length
     : 0
-  const showBulkBar = Boolean(selection && !selection.disabled && selection.endpoints.size > 0)
+  const selectedRows =
+    selection && !selection.disabled
+      ? collectSelectedCfstRows(selection.rowKeys, sortedRows, rows)
+      : []
+  const showBulkBar = selectedRows.length > 0
+
+  function selectTop() {
+    if (!selection || selection.disabled || !canSelectTop) return
+    selection.replace(visibleSelectable.slice(0, topCount))
+  }
+
+  function exportSelectedCsv() {
+    const csv = new Blob(['\uFEFF', formatCfstCsv(selectedRows)], {
+      type: 'text/csv;charset=utf-8',
+    })
+    const url = URL.createObjectURL(csv)
+    const link = document.createElement('a')
+    link.className = 'cfst-csv-download-link'
+    link.href = url
+    link.download = 'cfst-selected.csv'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
 
   function toggleSort(key: Exclude<CfstSortKey, 'default'>) {
     setSort((current) => {
@@ -127,14 +158,6 @@ export function CfstResults({
     setSearch('')
     setColoFilter(null)
     setZeroLossOnly(false)
-  }
-
-  function collectSelectedEntries() {
-    if (!selection) return []
-    const selected = selection.endpoints
-    return rows
-      .filter((row) => selected.has(row.endpoint))
-      .map((row) => formatCfstHandoffEntry(row))
   }
 
   const coloEntries = [...coloCounts.entries()].sort(
@@ -235,23 +258,30 @@ export function CfstResults({
                 仅零丢包
               </button>
             </div>
-            {selection && !selection.disabled && visibleSelectable.length >= 2 && (
+            {selection && !selection.disabled && visibleSelectable.length > 0 && (
               <div className="cfst-quick-select flex shrink-0 items-center gap-1">
-                {[5, 10, 20].map(
-                  (count) =>
-                    (count === 5 || visibleSelectable.length > (count === 10 ? 5 : 10)) && (
-                      <Button
-                        key={count}
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        className={`cfst-select-top${count}`}
-                        onClick={() => selection.replace(visibleSelectable.slice(0, count))}
-                      >
-                        选前 {count}
-                      </Button>
-                    ),
-                )}
+                <Input
+                  type="number"
+                  min={1}
+                  step={1}
+                  aria-label="前 N 条的数量"
+                  className="cfst-select-top-count h-6 w-16 tabular-nums"
+                  value={topCountInput}
+                  onChange={(event) => setTopCountInput(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') selectTop()
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="cfst-select-top-button"
+                  disabled={!canSelectTop}
+                  onClick={selectTop}
+                >
+                  选取前 {canSelectTop ? topCount : 'N'} 条
+                </Button>
               </div>
             )}
           </div>
@@ -290,13 +320,11 @@ export function CfstResults({
                           const visibleSet = new Set(visibleSelectable)
                           if (checked) {
                             selection.replace([
-                              ...new Set([...selection.endpoints, ...visibleSelectable]),
+                              ...new Set([...selection.rowKeys, ...visibleSelectable]),
                             ])
                           } else {
                             selection.replace(
-                              [...selection.endpoints].filter(
-                                (endpoint) => !visibleSet.has(endpoint),
-                              ),
+                              [...selection.rowKeys].filter((key) => !visibleSet.has(key)),
                             )
                           }
                         }}
@@ -373,7 +401,7 @@ export function CfstResults({
               const key = cfstRowKey(scan)
               const isBest = key === bestKey
               const copied = copiedKey === key
-              const selected = selection?.endpoints.has(endpoint) ?? false
+              const selected = selection?.rowKeys.has(key) ?? false
               const noteText = (
                 archive_port === undefined ? notes : [...notes, `原分组端口 ${archive_port}`]
               ).join(' · ')
@@ -394,9 +422,9 @@ export function CfstResults({
                         {selection && !selection.disabled && (
                           <Checkbox
                             className="cfst-endpoint-checkbox after:-inset-x-1"
-                            aria-label={`选择 ${endpoint} 送入 Xray`}
+                            aria-label={`选择 ${endpoint}${archive_port === undefined ? '' : `，原分组端口 ${archive_port}`}`}
                             checked={selected}
-                            onCheckedChange={(checked) => selection.change(endpoint, checked)}
+                            onCheckedChange={(checked) => selection.change(key, checked)}
                           />
                         )}
                       </div>
@@ -511,7 +539,7 @@ export function CfstResults({
 
         {showBulkBar && selection && (
           <BulkActionBar
-            count={selection.endpoints.size}
+            count={selectedRows.length}
             className="cfst-bulk-bar"
             countClassName="cfst-bulk-count"
             statusMessage={copiedKey === 'bulk-cfst-ips' ? '已复制所选 IP' : ''}
@@ -521,7 +549,7 @@ export function CfstResults({
               className="cfst-bulk-send-start gap-1.5 px-3"
               disabled={selection.handoffDisabled}
               focusableWhenDisabled
-              onClick={() => selection.onSendToXray(collectSelectedEntries(), true)}
+              onClick={() => selection.onSendToXray(selectedRows.map(formatCfstHandoffEntry), true)}
             >
               <Play data-icon="inline-start" aria-hidden="true" />
               送入并立即测速
@@ -532,7 +560,9 @@ export function CfstResults({
               className="cfst-bulk-send-append gap-1.5 px-2.5"
               disabled={selection.handoffDisabled}
               focusableWhenDisabled
-              onClick={() => selection.onSendToXray(collectSelectedEntries(), false)}
+              onClick={() =>
+                selection.onSendToXray(selectedRows.map(formatCfstHandoffEntry), false)
+              }
             >
               <ArrowRight data-icon="inline-start" aria-hidden="true" />
               加入 Xray 列表
@@ -541,7 +571,9 @@ export function CfstResults({
               type="button"
               variant="outline"
               className="cfst-bulk-copy gap-1.5 px-2.5"
-              onClick={() => copyValue('bulk-cfst-ips', [...selection.endpoints].join('\n'))}
+              onClick={() =>
+                copyValue('bulk-cfst-ips', selectedRows.map((row) => row.endpoint).join('\n'))
+              }
             >
               {copiedKey === 'bulk-cfst-ips' ? (
                 <Check data-icon="inline-start" className="text-status-ok" aria-hidden="true" />
@@ -549,6 +581,15 @@ export function CfstResults({
                 <Copy data-icon="inline-start" aria-hidden="true" />
               )}
               {copiedKey === 'bulk-cfst-ips' ? '已复制' : '复制 IP'}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              className="cfst-bulk-export gap-1.5 px-2.5"
+              onClick={exportSelectedCsv}
+            >
+              <Download data-icon="inline-start" aria-hidden="true" />
+              导出所选 CSV
             </Button>
           </BulkActionBar>
         )}

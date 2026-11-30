@@ -87,8 +87,8 @@ export function useCfstView({
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [pendingHistoryDeletes, setPendingHistoryDeletes] = useState(new Set<string>())
-  const [selectedEndpoints, setSelectedEndpoints] = useState(new Set<string>())
-  const [replaySelectedEndpoints, setReplaySelectedEndpoints] = useState(new Set<string>())
+  const [selectedRowKeys, setSelectedRowKeys] = useState(new Set<string>())
+  const [replaySelectedRowKeys, setReplaySelectedRowKeys] = useState(new Set<string>())
 
   const { controller } = session
   const task = session.active?.owner === 'cfst' ? session.active : null
@@ -193,7 +193,7 @@ export function useCfstView({
       ratio: setProgressRatio,
       started: () => {
         setRunId((id) => id + 1)
-        setSelectedEndpoints(new Set())
+        setSelectedRowKeys(new Set())
         setResult(null)
       },
       publish: (value) => setLive({ ...value, download }),
@@ -433,8 +433,8 @@ export function useCfstView({
 
   const networkPromptOpen = running && Boolean(warning)
   const bulkBarVisible = history
-    ? replaySelectedEndpoints.size > 0 && !running && !updating
-    : selectedEndpoints.size > 0 && !running && !updating
+    ? replaySelectedRowKeys.size > 0 && !running && !updating
+    : selectedRowKeys.size > 0 && !running && !updating
 
   function handleSend(entries: string[], autoStart: boolean) {
     if (entries.length === 0 || handoffBlocked) return
@@ -468,14 +468,14 @@ export function useCfstView({
         onView={(replay) => {
           onCloseQuickConfig()
           setHistory(replay)
-          setReplaySelectedEndpoints(new Set())
+          setReplaySelectedRowKeys(new Set())
           setHistoryError('')
           setHistoryStatus('')
         }}
         onDelete={(id) => {
           deleted(id)
           if (result?.historyId === id) {
-            setSelectedEndpoints(new Set())
+            setSelectedRowKeys(new Set())
           }
         }}
       />
@@ -599,25 +599,21 @@ export function useCfstView({
                 emptyTitle={
                   history.detail.status !== 'completed' ? '暂无已保存的初筛结果' : undefined
                 }
-                selection={
-                  history.detail.status === 'archived'
-                    ? undefined
-                    : {
-                        endpoints: replaySelectedEndpoints,
-                        disabled: running || updating,
-                        handoffDisabled: handoffBlocked,
-                        onSendToXray: handleSend,
-                        change: (endpoint, checked) => {
-                          setReplaySelectedEndpoints((previous) => {
-                            const next = new Set(previous)
-                            if (checked) next.add(endpoint)
-                            else next.delete(endpoint)
-                            return next
-                          })
-                        },
-                        replace: (endpoints) => setReplaySelectedEndpoints(new Set(endpoints)),
-                      }
-                }
+                selection={{
+                  rowKeys: replaySelectedRowKeys,
+                  disabled: running || updating,
+                  handoffDisabled: handoffBlocked,
+                  onSendToXray: handleSend,
+                  change: (key, checked) => {
+                    setReplaySelectedRowKeys((previous) => {
+                      const next = new Set(previous)
+                      if (checked) next.add(key)
+                      else next.delete(key)
+                      return next
+                    })
+                  },
+                  replace: (keys) => setReplaySelectedRowKeys(new Set(keys)),
+                }}
               />
             </section>
           )}
@@ -645,19 +641,19 @@ export function useCfstView({
               retest={retestFor(result?.historyId, result?.completed)}
               statusBar={statusBar}
               selection={{
-                endpoints: selectedEndpoints,
+                rowKeys: selectedRowKeys,
                 disabled: running || updating,
                 handoffDisabled: handoffBlocked,
                 onSendToXray: handleSend,
-                change: (endpoint, checked) => {
-                  setSelectedEndpoints((previous) => {
+                change: (key, checked) => {
+                  setSelectedRowKeys((previous) => {
                     const next = new Set(previous)
-                    if (checked) next.add(endpoint)
-                    else next.delete(endpoint)
+                    if (checked) next.add(key)
+                    else next.delete(key)
                     return next
                   })
                 },
-                replace: (endpoints) => setSelectedEndpoints(new Set(endpoints)),
+                replace: (keys) => setSelectedRowKeys(new Set(keys)),
               }}
               emptyState={
                 !live && !result ? (

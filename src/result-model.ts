@@ -165,6 +165,36 @@ export function cfstRowKey({ archive_port, endpoint }: CfstRow) {
   return archive_port === undefined ? endpoint : `${archive_port}/${endpoint}`
 }
 
+export function collectSelectedCfstRows(
+  selectedKeys: ReadonlySet<string>,
+  sortedRows: CfstRow[],
+  sourceRows: CfstRow[],
+) {
+  if (selectedKeys.size === 0) return []
+  const remaining = new Set(selectedKeys)
+  const selected = sortedRows.filter((row) => remaining.delete(cfstRowKey(row)))
+  // Keep selections that are hidden by the current filters.
+  if (remaining.size > 0) {
+    selected.push(...sourceRows.filter((row) => remaining.delete(cfstRowKey(row))))
+  }
+  return selected
+}
+
+export function formatCfstCsv(rows: CfstRow[]) {
+  function escapeCell(value: string | number | null | undefined) {
+    const text = String(value ?? '')
+    return /[,"\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+  }
+
+  const lines = rows.map((row) => {
+    const { ip, port } = endpointParts(row.endpoint)
+    return [ip, port, row.colo, row.latency, row.loss, row.speed, row.notes.join(' · ')]
+      .map(escapeCell)
+      .join(',')
+  })
+  return ['IP,实际端口,COLO,延迟 (ms),丢包率,下载速度 (MB/s),备注', ...lines, ''].join('\r\n')
+}
+
 export function projectCfstResults(
   groups: ProbeGroup[] | undefined,
   live: LiveProbeState | undefined,
@@ -242,7 +272,7 @@ export function filterCfstResults(
           return a.endpoint < b.endpoint ? -1 : a.endpoint > b.endpoint ? 1 : 0
         })
 
-  const visibleSelectable = [...new Set(sortedRows.map((row) => row.endpoint))]
+  const visibleSelectable = [...new Set(sortedRows.map(cfstRowKey))]
 
   return {
     sortedRows,

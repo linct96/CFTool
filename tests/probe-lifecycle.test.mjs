@@ -5,8 +5,10 @@ import { createQueue, createWriter } from '../src/write-queue.ts'
 import {
   applyProbeEvents,
   cfstRowKey,
+  collectSelectedCfstRows,
   filterCfstResults,
   filterXrayResults,
+  formatCfstCsv,
   projectCfstResults,
   projectXrayResults,
   replaceXrayReading,
@@ -242,6 +244,83 @@ test('cfst projection and handoff helper preserve colo, notes, and target dedupl
   assert.equal(merged.added, 1)
   assert.equal(merged.value, '104.16.0.1:443#旧备注\nedge.example\n104.16.0.2:443#NRT')
   assert.equal(countActiveNodes('# vless://disabled\nvless://active\n\n'), 1)
+})
+
+test('cfst top 10 after COLO filtering and latency sorting matches CSV and Xray targets', () => {
+  const ports = [443, 8443, 2053]
+  const targets = Array.from({ length: 13 }, (_, index) => ({
+    ip: index < 2 ? '2001:db8::1' : `192.0.2.${index}`,
+    port: ports[index % ports.length],
+  }))
+  const rows = targets.map(({ ip, port }, index) => {
+    const host = ip.includes(':') ? `[${ip}]` : ip
+    return {
+      endpoint: `${host}:${port}`,
+      colo: index === 12 ? 'NRT' : 'HKG',
+      latency: index === 12 ? 1 : 10 + index,
+      sent: 4,
+      received: 4,
+      loss: 0,
+      speed: 5,
+      notes: [],
+    }
+  })
+  const group = { node: null, xray: [], cfst: [...rows].reverse() }
+  const expected = rows.slice(0, 10).map((row) => row.endpoint)
+  for (const groups of [[group], [{ ...group, archive_port: 80 }]]) {
+    const model = projectCfstResults(groups, undefined)
+    const view = filterCfstResults(model, '', 'HKG', false, true, { key: 'latency', dir: 'asc' })
+    const keys = new Set(view.visibleSelectable.slice(0, 10))
+    const checked = view.sortedRows.filter((row) => keys.has(cfstRowKey(row)))
+    const selected = collectSelectedCfstRows(keys, view.sortedRows, model.rows)
+    assert.deepEqual(selected, checked)
+    assert.deepEqual(
+      selected.map((row) => row.endpoint),
+      expected,
+    )
+    const entries = selected.map(formatCfstHandoffEntry)
+    assert.deepEqual(
+      entries,
+      expected.map((endpoint) => `${endpoint}#HKG`),
+    )
+    assert.equal(appendXrayTargets('', entries).value, entries.join('\n'))
+    assert.deepEqual(
+      formatCfstCsv(selected).split('\r\n').slice(1, -1),
+      targets.slice(0, 10).map(({ ip, port }, index) => `${ip},${port},HKG,${10 + index},0,5,`),
+    )
+  }
+})
+
+test('cfst archive selects the correct reading and escapes CSV remarks with missing metrics', () => {
+  const row = {
+    endpoint: '[2001:db8::2]:2053',
+    notes: ['香港, "备用"\n线路', '自选'],
+    sent: 4,
+    received: 3,
+    loss: 0.25,
+    latency: null,
+    speed: null,
+    colo: null,
+  }
+  const model = projectCfstResults(
+    [
+      { node: null, xray: [], archive_port: 443, cfst: [row] },
+      { node: null, xray: [], archive_port: 8443, cfst: [{ ...row, latency: 15 }] },
+    ],
+    undefined,
+  )
+  const view = filterCfstResults(model, '', null, false, true, { key: 'latency', dir: 'desc' })
+  assert.deepEqual(view.visibleSelectable, [`8443/${row.endpoint}`, `443/${row.endpoint}`])
+  const selected = collectSelectedCfstRows(
+    new Set([`443/${row.endpoint}`]),
+    view.sortedRows,
+    model.rows,
+  )
+  assert.equal(
+    formatCfstCsv(selected),
+    'IP,实际端口,COLO,延迟 (ms),丢包率,下载速度 (MB/s),备注\r\n' +
+      '2001:db8::2,2053,,,0.25,,"香港, ""备用""\n线路 · 自选"\r\n',
+  )
 })
 
 test('publishing batches preserves order and respects dynamic xray rounds', () => {
