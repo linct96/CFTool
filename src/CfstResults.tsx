@@ -385,14 +385,12 @@ export function CfstResults({
                   />
                 </TableHead>
               )}
-              {retest && (
-                <TableHead
-                  scope="col"
-                  className={`${actionsCell} cfst-actions-column h-8 w-44 bg-sidebar text-muted-foreground`}
-                >
-                  操作
-                </TableHead>
-              )}
+              <TableHead
+                scope="col"
+                className={`${actionsCell} cfst-actions-column h-8 w-44 bg-sidebar text-muted-foreground`}
+              >
+                操作
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody className="cfst-results-rows">
@@ -487,50 +485,46 @@ export function CfstResults({
                       )}
                     </TableCell>
                   )}
-                  {retest && (
-                    <TableCell className={`${actionsCell} cfst-actions-cell bg-inherit`}>
-                      {activeRetest ? (
-                        <div className="cfst-row-retest-controls flex items-center justify-end gap-1">
-                          {!activeRetest.download && (
-                            <output className="cfst-row-retest-status text-xs text-muted-foreground">
-                              {activeRetest.warning ? '待确认' : '测速中'}
-                            </output>
-                          )}
+                  <TableCell className={`${actionsCell} cfst-actions-cell bg-inherit`}>
+                    {activeRetest ? (
+                      <div className="cfst-row-retest-controls flex items-center justify-end gap-1">
+                        {!activeRetest.download && (
+                          <output className="cfst-row-retest-status text-xs text-muted-foreground">
+                            {activeRetest.warning ? '待确认' : '测速中'}
+                          </output>
+                        )}
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          className="cfst-row-retest-stop shrink-0"
+                          aria-label={`取消 ${endpoint} 的 CFST 重测`}
+                          disabled={activeRetest.cancelling || activeRetest.confirming}
+                          onClick={activeRetest.stop}
+                        >
+                          {activeRetest.cancelling ? '取消中…' : '取消'}
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="cfst-row-actions flex items-center justify-end gap-1">
+                        {feedback && <RowFeedbackPopover endpoint={endpoint} items={[feedback]} />}
+                        {retestActions.map(({ label, download }) => (
                           <Button
+                            key={label}
                             type="button"
                             size="xs"
-                            variant="outline"
-                            className="cfst-row-retest-stop shrink-0"
-                            aria-label={`取消 ${endpoint} 的 CFST 重测`}
-                            disabled={activeRetest.cancelling || activeRetest.confirming}
-                            onClick={activeRetest.stop}
+                            variant="ghost"
+                            className={`cfst-row-retest ${download ? 'cfst-retest-download' : 'cfst-retest-latency'} shrink-0 text-muted-foreground`}
+                            aria-label={`${label}：${endpoint}`}
+                            disabled={!retest || retest.disabled}
+                            onClick={() => retest?.run(endpoint, download)}
                           >
-                            {activeRetest.cancelling ? '取消中…' : '取消'}
+                            {label}
                           </Button>
-                        </div>
-                      ) : (
-                        <div className="cfst-row-actions flex items-center justify-end gap-1">
-                          {feedback && (
-                            <RowFeedbackPopover endpoint={endpoint} items={[feedback]} />
-                          )}
-                          {retestActions.map(({ label, download }) => (
-                            <Button
-                              key={label}
-                              type="button"
-                              size="xs"
-                              variant="ghost"
-                              className={`cfst-row-retest ${download ? 'cfst-retest-download' : 'cfst-retest-latency'} shrink-0 text-muted-foreground`}
-                              aria-label={`${label}：${endpoint}`}
-                              disabled={retest.disabled}
-                              onClick={() => retest.run(endpoint, download)}
-                            >
-                              {label}
-                            </Button>
-                          ))}
-                        </div>
-                      )}
-                    </TableCell>
-                  )}
+                        ))}
+                      </div>
+                    )}
+                  </TableCell>
                 </TableRow>
               )
             })}
