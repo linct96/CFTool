@@ -694,7 +694,7 @@ mod tests {
         let stage = PrivateDir::new(component.root.join("pending")).unwrap();
         let archive = stage.path().join("release.zip");
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let bundled = test_binaries().join("cfst");
+        let bundled = test_binary("cfst");
         assert!(
             command("/usr/bin/zip")
                 .arg("-jq")
