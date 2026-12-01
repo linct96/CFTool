@@ -62,7 +62,9 @@ sudo apt install ./src-tauri/target/release/bundle/deb/*.deb
 
 ## CI 产物与发布
 
-GitHub Actions 在发往 `main` 的 PR、`main` 推送及 `v` 开头的标签推送时运行检查。Debian 任务会构建并核验安装包。标签构建还会生成 Windows 和 macOS 安装包。
+GitHub Actions 在发往 `main` 的 PR、`main` 推送及 `v` 开头的标签推送时运行。公共 `check` 先在 Ubuntu 上执行前端检查、Rust 格式检查和发布标签校验（仅标签）。通过后，`macos`、`debian`、`windows` 并行执行各自的 Rust 检查和回归测试；公共检查失败时跳过这三个任务。
+
+Debian 任务每次都构建并核验安装包。Windows 和 macOS 只在标签构建时生成并核验安装包。
 
 | Actions 产物          | 内容                                             |
 | --------------------- | ------------------------------------------------ |
