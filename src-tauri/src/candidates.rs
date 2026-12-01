@@ -102,12 +102,12 @@ fn parse_subscription(body: &str) -> Result<Vec<Candidate>> {
     }
     let mut ips = Vec::new();
     for (line, entry, note) in entries(body) {
+        let Some((ip, port)) = endpoint(entry).filter(|&(ip, _)| public_candidate(ip)) else {
+            continue;
+        };
         if ips.len() == MAX_ENTRIES {
             return Err(format!("订阅超过 {MAX_ENTRIES} 个候选 IP").into());
         }
-        let (ip, port) = endpoint(entry)
-            .filter(|&(ip, _)| public_candidate(ip))
-            .ok_or_else(|| format!("订阅内容第 {line} 行不是有效的公网 IP"))?;
         if port == Some(u16::MAX) {
             return Err(format!("订阅内容第 {line} 行：CFST 不支持测速端口 65535").into());
         }
@@ -116,9 +116,6 @@ fn parse_subscription(body: &str) -> Result<Vec<Candidate>> {
             port,
             note: note.into(),
         });
-    }
-    if ips.is_empty() {
-        return Err("订阅不包含候选 IP".into());
     }
     Ok(ips)
 }
@@ -549,6 +546,9 @@ impl PreparedCfst {
             self.derived.into_iter(),
             self.limit - self.direct.len(),
         ));
+        if self.direct.is_empty() {
+            return Err("没有可测速的候选 IP".into());
+        }
         // Charge only selected CIDR endpoints, after direct and subscription deduplication.
         let mut remaining_note_bytes = MAX_EXPANDED_CIDR_NOTE_BYTES;
         for (network, notes) in self.networks.iter().filter(|(_, notes)| !notes.is_empty()) {
@@ -757,7 +757,7 @@ mod tests {
             CandidateCheck::inspect(text, CfstPorts::fixed(443), 3, |line, _| match line {
                 8 => Err("下载失败".into()),
                 9 => Ok("# bad entry follows\n127.0.0.1".into()),
-                10 => Ok("1.1.1.1\n1.1.1.1:443 # duplicate\n8.8.4.4".into()),
+                10 => Ok("1.1.1.1\nnot an IP\n1.1.1.1:443 # duplicate\n8.8.4.4\nfd00::1".into()),
                 _ => unreachable!(),
             })
             .unwrap();
@@ -772,18 +772,32 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(8, 0), (9, 0), (10, 2)]
         );
-        assert_eq!(report.issue_count, 3);
+        assert_eq!(report.issue_count, 2);
         assert_eq!(
             report
                 .issues
                 .iter()
                 .map(|issue| issue.line)
                 .collect::<Vec<_>>(),
-            [7, 8, 9]
+            [7, 8]
         );
         assert_eq!(report.issues[1].message, "下载失败");
-        assert!(report.issues[2].message.contains("订阅内容第 2 行"));
         assert!(endpoints.is_none());
+
+        let subscription = "https://example.invalid/body";
+        let only_invalid = |_: usize, _: &Url| Ok("127.0.0.1\nnot an IP".into());
+        let resolved = parse(&format!("1.1.1.1\n{subscription}"))
+            .unwrap()
+            .prepare(CfstPorts::fixed(443), 3)
+            .resolve(only_invalid)
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        let error = parse(subscription)
+            .unwrap()
+            .prepare(CfstPorts::fixed(443), 3)
+            .resolve(only_invalid)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "没有可测速的候选 IP");
     }
 
     #[test]
