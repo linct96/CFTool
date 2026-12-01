@@ -56,7 +56,7 @@ jobs:
           cargo test --locked --lib shutdown_cancels_update_reaps_child_and_removes_staging
       - name: Build macOS application
         if: github.ref_type == 'tag'
-        run: pnpm tauri build --target aarch64-apple-darwin --bundles app -- -- --locked
+        run: pnpm tauri build --target aarch64-apple-darwin --bundles app -- --locked
       - name: Verify and archive macOS application
         if: github.ref_type == 'tag'
         env:
@@ -112,7 +112,7 @@ jobs:
           cargo test --locked --lib bundled_xray_switches_outbounds
           cargo test --locked --lib runs_resumes_reruns_and_retests_unified_xray
       - name: Build Debian package
-        run: pnpm tauri build --bundles deb -- -- --locked
+        run: pnpm tauri build --bundles deb -- --locked
       - name: Verify Debian package
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -171,7 +171,7 @@ jobs:
           cargo test --locked --lib runs_resumes_reruns_and_retests_unified_xray
       - name: Build Windows installer
         if: github.ref_type == 'tag'
-        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis -- -- --locked
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
       - name: Verify Windows installer
         if: github.ref_type == 'tag'
         env:
