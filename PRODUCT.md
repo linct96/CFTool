@@ -24,7 +24,7 @@ Unlike CLI-only scripts or bloated proxy clients, CFTool pairs local CFST scanni
 - Tech stack stays consistent: Tauri 2 + Rust, React 19, TypeScript, Vite, Tailwind CSS v4, shadcn/ui (Base UI), TanStack Form + Zod.
 - Outer window chrome & sidebar layout are preserved: 44px drag header + 48px left icon navigation rail (`优选` at top, `设置` at bottom) + rounded top-left `<main>` container (`rounded-tl-2xl border-t border-l`).
 - Two top-level pages are preserved: **优选 (CFST 初筛 / Xray 测速 / 收藏)** and **设置 (常规 / Xray 参数 / CFST 参数 / 依赖工具)**, keeping drafts and in-flight probes or engine updates mounted across page switches.
-- Local-first persistence: `ip-list.txt`, `xray-targets.txt`, `nodes.txt`, `config.json`, `favorites.json`, and versioned `history/<id>.json` in per-user app data. macOS engine updates are stored outside the application bundle. Windows and Debian update engines through their installation packages.
+- Local-first persistence: `cfst-input-groups.json`, `xray-targets.txt`, `nodes.txt`, `config.json`, `favorites.json`, and versioned `history/<id>.json` in per-user app data. macOS engine updates are stored outside the application bundle. Windows and Debian update engines through their installation packages.
 
 ## Brand Commitments
 

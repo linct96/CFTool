@@ -1,4 +1,4 @@
-use crate::{IP_LIST, write_atomic};
+use crate::{check_cfst_input_size, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, io, path::Path};
 use tauri::{AppHandle, Manager};
@@ -34,9 +34,7 @@ impl InputGroups {
             if name.encode_utf16().count() > 80 {
                 return Err("输入组名称最多 80 个字符".into());
             }
-            IP_LIST
-                .check_size(&group.ips)
-                .map_err(|err| err.to_string())?;
+            check_cfst_input_size(&group.ips).map_err(|err| err.to_string())?;
         }
         if !ids.contains(self.active_id.as_str()) {
             return Err("当前输入组不存在".into());
@@ -55,16 +53,12 @@ fn load(dir: &Path) -> Result<InputGroups, String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.to_string()),
     }
-    let ips = IP_LIST
-        .read(dir)
-        .map_err(|err| err.to_string())?
-        .unwrap_or_default();
     Ok(InputGroups {
         active_id: "default".into(),
         groups: vec![Group {
             id: "default".into(),
             name: "默认组".into(),
-            ips,
+            ips: String::new(),
         }],
     })
 }
@@ -96,19 +90,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cfst_input_groups_restore_legacy_text_and_persist_selection_and_copies() {
+    fn cfst_input_groups_start_empty_and_persist_selection_and_copies() {
         let temp = crate::process::PrivateDir::new(
             std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
         )
         .unwrap();
         let dir = temp.path();
-        let original = "\u{feff}# 手工选址\r\n1.1.1.1:443  # 原备注\r\n\r\n";
-        IP_LIST.write(dir, original).unwrap();
-
         let mut stored = load(dir).unwrap();
         assert_eq!(stored.active_id, "default");
         assert_eq!(stored.groups[0].name, "默认组");
-        assert_eq!(stored.groups[0].ips, original);
+        assert!(stored.groups[0].ips.is_empty());
+
+        let original = "\u{feff}# 手工选址\r\n1.1.1.1:443  # 原备注\r\n\r\n";
+        stored.groups[0].ips = original.into();
         stored.groups.push(Group {
             id: "second".into(),
             name: "另一组".into(),
@@ -133,10 +127,15 @@ mod tests {
         reopened.active_id = "copy".into();
         save(dir, &reopened).unwrap();
 
-        let reopened = load(dir).unwrap();
+        let mut reopened = load(dir).unwrap();
         assert_eq!(reopened.active_id, "copy");
         assert_eq!(reopened.groups[2].ips, original);
         assert_eq!(reopened.groups[0].ips, original);
-        assert_eq!(IP_LIST.read(dir).unwrap().as_deref(), Some(original));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+
+        reopened.groups[0].ips = "a".repeat(10 * crate::MIB);
+        reopened.validate().unwrap();
+        reopened.groups[0].ips.push('a');
+        assert_eq!(reopened.validate().unwrap_err(), "IP 列表超过 10 MB");
     }
 }

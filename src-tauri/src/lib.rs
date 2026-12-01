@@ -58,11 +58,9 @@ fn history_dir(app: &AppHandle) -> tauri::Result<PathBuf> {
     Ok(app.path().app_data_dir()?.join("history"))
 }
 
-const INPUT_LIMIT: usize = 1024 * 1024;
-const IP_LIST: StoredInput = StoredInput {
-    filename: "ip-list.txt",
-    label: "IP 列表",
-};
+const MIB: usize = 1024 * 1024;
+const INPUT_LIMIT: usize = MIB;
+const CFST_INPUT_LIMIT: usize = 10 * MIB;
 const VLESS_NODES: StoredInput = StoredInput {
     filename: "nodes.txt",
     label: "VLESS 节点",
@@ -77,15 +75,23 @@ struct StoredInput {
     label: &'static str,
 }
 
+fn check_input_size(text: &str, label: &str, limit: usize) -> io::Result<()> {
+    if text.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label}超过 {} MB", limit / MIB),
+        ));
+    }
+    Ok(())
+}
+
+fn check_cfst_input_size(text: &str) -> io::Result<()> {
+    check_input_size(text, "IP 列表", CFST_INPUT_LIMIT)
+}
+
 impl StoredInput {
     fn check_size(&self, text: &str) -> io::Result<()> {
-        if text.len() > INPUT_LIMIT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}超过 1 MB", self.label),
-            ));
-        }
-        Ok(())
+        check_input_size(text, self.label, INPUT_LIMIT)
     }
 
     fn read(&self, dir: &Path) -> io::Result<Option<String>> {
@@ -190,8 +196,9 @@ async fn run_probe(
     preview_id: Option<String>,
     progress: Channel<probe::Event>,
 ) -> Result<Option<probe::Report>, String> {
-    if request.len() > 6 * INPUT_LIMIT + 64 * 1024 {
-        return Err("测速输入超过 1 MB".into());
+    // Allow for JSON escaping and request metadata before parsing the input.
+    if request.len() > 6 * CFST_INPUT_LIMIT + 64 * 1024 {
+        return Err(format!("测速输入超过 {} MB", CFST_INPUT_LIMIT / MIB));
     }
     let mut request: probe::Request =
         serde_json::from_str(&request).map_err(|_| "测速输入格式无效")?;
@@ -830,39 +837,32 @@ mod tests {
     }
 
     #[test]
-    fn restores_ip_list_and_xray_targets_verbatim() {
+    fn restores_xray_targets_verbatim() {
         let temporary =
             process::PrivateDir::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()))
                 .unwrap();
         let dir = temporary.path().join("app-data");
-        assert_eq!(IP_LIST.read(&dir).unwrap(), None);
+        assert_eq!(XRAY_TARGETS.read(&dir).unwrap(), None);
 
         let edited = "203.0.113.11:443 # 手动备注\n[2001:db8::1]:8443\n\n";
-        IP_LIST.write(&dir, edited).unwrap();
-        assert_eq!(IP_LIST.read(&dir).unwrap().as_deref(), Some(edited));
+        XRAY_TARGETS.write(&dir, edited).unwrap();
+        assert_eq!(XRAY_TARGETS.read(&dir).unwrap().as_deref(), Some(edited));
         let oversized = "a".repeat(INPUT_LIMIT + 1);
-        assert!(IP_LIST.write(&dir, &oversized).is_err());
-        assert_eq!(IP_LIST.read(&dir).unwrap().as_deref(), Some(edited));
+        assert!(XRAY_TARGETS.write(&dir, &oversized).is_err());
+        assert_eq!(XRAY_TARGETS.read(&dir).unwrap().as_deref(), Some(edited));
 
-        IP_LIST.write(&dir, "").unwrap();
-        assert_eq!(IP_LIST.read(&dir).unwrap().as_deref(), Some(""));
-        let path = dir.join("ip-list.txt");
+        XRAY_TARGETS.write(&dir, "").unwrap();
+        assert_eq!(XRAY_TARGETS.read(&dir).unwrap().as_deref(), Some(""));
+        let path = dir.join(XRAY_TARGETS.filename);
         #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
         fs::write(&path, oversized).unwrap();
-        assert!(IP_LIST.read(&dir).is_err());
+        assert!(XRAY_TARGETS.read(&dir).is_err());
         fs::write(&path, [0xff]).unwrap();
-        assert!(IP_LIST.read(&dir).is_err());
-
-        assert_eq!(XRAY_TARGETS.read(&dir).unwrap(), None);
-        XRAY_TARGETS.write(&dir, "1.1.1.1:443#new\n").unwrap();
-        assert_eq!(
-            XRAY_TARGETS.read(&dir).unwrap().as_deref(),
-            Some("1.1.1.1:443#new\n")
-        );
+        assert!(XRAY_TARGETS.read(&dir).is_err());
     }
 
     #[test]

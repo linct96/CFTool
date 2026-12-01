@@ -63,7 +63,7 @@ pub struct CfstInput {
 
 impl CfstInput {
     fn validate(&self) -> Result<()> {
-        crate::IP_LIST.check_size(&self.ips)?;
+        crate::check_cfst_input_size(&self.ips)?;
         if !(1..=1024).contains(&self.candidate_limit) {
             return Err("每轮候选 IP 上限必须在 1–1024 之间".into());
         }

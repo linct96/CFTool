@@ -23,13 +23,14 @@
 - macOS 使用 `~/Library/Application Support/com.cfspeed.desktop/`。
 - Debian 使用 `$XDG_DATA_HOME/com.cfspeed.desktop/`，默认位于 `~/.local/share/com.cfspeed.desktop/`。
 
-| 文件或目录                                     | 保存内容                                                                                                    |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `ip-list.txt`、`xray-targets.txt`、`nodes.txt` | CFST 候选、Xray 目标和原始 VLESS 链接。Windows 继承用户数据目录的权限，macOS 和 Debian 使用 `0600`。        |
-| `config.json`                                  | `cfst`、`xray` 两个配置节。后端加锁更新文件，保留其他配置节。外观偏好由前端保存于 WebView 的本地存储。      |
-| `favorites.json`                               | 收藏目标、节点成绩及用于关联线路的配置指纹。                                                                |
-| `history/<id>.json`                            | 版本化的参数快照、已展开目标、执行状态和结果。CFST 和 Xray 独立归档，历史使用节点名和配置指纹引用本机节点。 |
-| `cache/`、`engines/`                           | macOS 上的组件更新检查缓存与下载的可执行文件。                                                              |
+| 文件或目录                      | 保存内容                                                                                                    |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `cfst-input-groups.json`        | CFST 输入组、每组的候选文本和当前选中的组。                                                                 |
+| `xray-targets.txt`、`nodes.txt` | Xray 目标和原始 VLESS 链接。Windows 继承用户数据目录的权限，macOS 和 Debian 使用 `0600`。                   |
+| `config.json`                   | `cfst`、`xray` 两个配置节。后端加锁更新文件，保留其他配置节。外观偏好由前端保存于 WebView 的本地存储。      |
+| `favorites.json`                | 收藏目标、节点成绩及用于关联线路的配置指纹。                                                                |
+| `history/<id>.json`             | 版本化的参数快照、已展开目标、执行状态和结果。CFST 和 Xray 独立归档，历史使用节点名和配置指纹引用本机节点。 |
+| `cache/`、`engines/`            | macOS 上的组件更新检查缓存与下载的可执行文件。                                                              |
 
 需要原始节点链接时，程序通过配置指纹匹配 `nodes.txt` 中的本机节点。旧版混合 JSON 可以分别在 CFST 和 Xray 历史中只读回放，原文件保留。更早的 CSV 历史不进入应用历史列表。
 
